@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import jupytext
+import jupytext.config
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -162,11 +163,12 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
 
     meta_alerts = aggregate_meta_alerts(snort_df, anomalies)
     assert not meta_alerts.empty
+    assert ("SCAN SYN FIN", "2") in meta_alerts.index
 
     summary = summarize_meta_alerts(snort_df, meta_alerts)
     assert summary.raw_test_alerts == len(snort_df) // 2
     assert summary.meta_alert_count >= 1
-    assert 0.0 <= summary.compression_ratio <= 100.0
+    assert 0.0 < summary.compression_ratio <= 100.0
     assert summary.spotted_machines >= 2
     assert summary.spotted_ports >= 2
     assert summary.most_aggressive_machines
@@ -174,6 +176,7 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
 
     matplotlib.use("Agg")
     figs: list[Figure] = []
+    leaked: list[int] = []
     with plt.rc_context():
         try:
             apply_plot_style()
@@ -198,7 +201,9 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
         finally:
             for fig in figs:
                 plt.close(fig)
-    assert plt.get_fignums() == []
+            leaked = list(plt.get_fignums())
+            plt.close("all")
+    assert leaked == []
 
 
 def test_notebooks_in_sync() -> None:
@@ -220,14 +225,31 @@ def test_notebooks_in_sync() -> None:
             f"{py_path.name} and {ipynb_path.name} are out of sync; run `jupytext --sync`"
         )
 
+        cfg = jupytext.config.load_jupytext_config(str(ipynb_path))
+        py_text = py_path.read_text(encoding="utf-8")
+        assert jupytext.writes(ipynb_nb, fmt="py:percent", config=cfg) == py_text, (
+            f"{py_path.name} and {ipynb_path.name} failed Jupytext round-trip parity; "
+            "run `jupytext --sync`"
+        )
+
+        ipynb_jupytext = ipynb_nb.get("metadata", {}).get("jupytext", {})
+        py_jupytext = py_nb.get("metadata", {}).get("jupytext", {})
+        assert ipynb_jupytext.get("formats") == "ipynb,py:percent"
+        assert "jupytext_version" not in ipynb_jupytext
+        assert "jupytext_version" not in py_jupytext
+        assert "jupytext_version" not in ipynb_jupytext.get("text_representation", {})
+        assert "jupytext_version" not in py_jupytext.get("text_representation", {})
+        assert "jupytext_version:" not in py_text
+
         code_cells = [cell for cell in ipynb_nb["cells"] if cell["cell_type"] == "code"]
         assert code_cells, f"{ipynb_path.name} contains no code cells"
-        assert all(cell.get("execution_count") is not None for cell in code_cells), (
-            f"{ipynb_path.name} contains unexecuted code cells"
-        )
+        assert [cell.get("execution_count") for cell in code_cells] == list(
+            range(1, len(code_cells) + 1)
+        ), f"{ipynb_path.name} code cells are not sequentially executed from 1"
         assert any(cell.get("outputs") for cell in code_cells), (
             f"{ipynb_path.name} has no executed code cell outputs"
         )
+
         error_outputs = [
             output
             for cell in code_cells
@@ -235,3 +257,26 @@ def test_notebooks_in_sync() -> None:
             if output.get("output_type") == "error"
         ]
         assert error_outputs == [], f"{ipynb_path.name} contains error outputs: {error_outputs}"
+
+        stderr_outputs = [
+            output
+            for cell in code_cells
+            for output in cell.get("outputs", [])
+            if output.get("output_type") == "stream" and output.get("name") == "stderr"
+        ]
+        assert stderr_outputs == [], f"{ipynb_path.name} contains stderr outputs: {stderr_outputs}"
+
+        for idx, cell in enumerate(code_cells, start=1):
+            outputs = cell.get("outputs", [])
+            png_count = sum(1 for output in outputs if "image/png" in output.get("data", {}))
+            assert png_count <= 1, (
+                f"{ipynb_path.name} code cell {idx} has {png_count} image/png outputs "
+                "(expected <= 1)"
+            )
+            for output in outputs:
+                if output.get("output_type") == "execute_result":
+                    raw_plain = output.get("data", {}).get("text/plain", "")
+                    plain = "".join(raw_plain) if isinstance(raw_plain, list) else str(raw_plain)
+                    assert not plain.startswith("<Figure "), (
+                        f"{ipynb_path.name} code cell {idx} leaked a Figure repr: {plain!r}"
+                    )
