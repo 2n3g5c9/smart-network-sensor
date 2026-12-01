@@ -1,0 +1,237 @@
+import math
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import jupytext
+import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.figure import Figure
+
+from smart_network_sensor import (
+    TrainingConfig,
+    aggregate_by_sid,
+    aggregate_meta_alerts,
+    apply_plot_style,
+    compute_rmse,
+    detect_anomalies,
+    parse_sotm34,
+    plot_anomalies,
+    plot_prediction_error,
+    plot_sid_timeseries,
+    plot_training_history,
+    predict_forecaster,
+    prepare_lstm_split,
+    select_top_sids,
+    summarize_meta_alerts,
+    train_forecaster,
+)
+
+NOTEBOOKS_DIR = Path(__file__).resolve().parent.parent / "notebooks"
+EXPECTED_NOTEBOOK_STEMS = ["SotM34", "Threatglass", "USMA_CDX_Network"]
+_MONTH_NAMES = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+
+def _format_sotm34_line(
+    timestamp: datetime,
+    *,
+    sid: str,
+    description: str,
+    classification: str,
+    priority: int,
+    ip_src: str,
+    p_src: int,
+    ip_dst: str,
+    p_dst: int,
+) -> str:
+    month_name = _MONTH_NAMES[timestamp.month - 1]
+    month_day = f"{month_name} {timestamp.day:02d} {timestamp:%H:%M:%S}"
+    return (
+        f"{month_day} bastion snort: [1:{sid}:1] {description} "
+        f"[Classification: {classification}] [Priority: {priority}] "
+        f"{{TCP}} {ip_src}:{p_src} -> {ip_dst}:{p_dst}"
+    )
+
+
+def _write_synthetic_sotm34_log(path: Path, *, total_hours: int = 40, burst_hour: int = 30) -> Path:
+    start = datetime(2005, 3, 1, 0, 0, 0)
+    lines: list[str] = []
+
+    for hour in range(total_hours):
+        hour_start = start + timedelta(hours=hour)
+        sid_specs = [
+            (
+                "1001",
+                "SCAN SYN FIN",
+                "Attempted Information Leak",
+                2,
+                60 if hour == burst_hour else 2 + (hour % 2),
+            ),
+            (
+                "1002",
+                "WEB-MISC robots.txt access",
+                "Web Application Attack",
+                3,
+                3 + (hour % 2),
+            ),
+            (
+                "1003",
+                "ICMP PING NMAP",
+                "Attempted Information Leak",
+                2,
+                2,
+            ),
+        ]
+        for sid, description, classification, priority, count in sid_specs:
+            for idx in range(count):
+                ts = hour_start + timedelta(minutes=idx % 58, seconds=5 + (idx % 50))
+                ip_src = f"10.0.0.{(idx % 4) + 1}"
+                ip_dst = f"192.168.1.{(idx % 3) + 10}"
+                lines.append(
+                    _format_sotm34_line(
+                        ts,
+                        sid=sid,
+                        description=description,
+                        classification=classification,
+                        priority=priority,
+                        ip_src=ip_src,
+                        p_src=20000 + (idx % 50),
+                        ip_dst=ip_dst,
+                        p_dst=80 if sid != "1001" else 443,
+                    )
+                )
+
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
+    log_path = _write_synthetic_sotm34_log(tmp_path / "synthetic_sotm34.log")
+
+    snort_df = parse_sotm34(log_path, default_year=2005)
+    assert not snort_df.empty
+    assert snort_df["Date"].is_monotonic_increasing
+
+    grouped_df, freq = aggregate_by_sid(snort_df)
+    assert freq == "h"
+    assert len(grouped_df) == 40
+
+    top_df, top_sids = select_top_sids(snort_df, freq, n_sids=3)
+    assert set(top_sids) == {"1001", "1002", "1003"}
+    assert list(top_df.columns) == top_sids
+
+    scaler, split = prepare_lstm_split(top_df, top_sids)
+    assert split.train_x.ndim == 3
+    assert split.test_x.ndim == 3
+    assert len(split.test_index) == split.test_y.shape[0]
+
+    config = TrainingConfig(max_epochs=40, neurons=8, batch_size=16, patience=20, seed=42)
+    result = train_forecaster(split.train_x, split.train_y, config=config)
+    assert result.epochs_run >= 1
+
+    y_hat_scaled = predict_forecaster(result.model, split.test_x)
+    y_hat = np.asarray(scaler.inverse_transform(y_hat_scaled), dtype=np.float64)
+    y_true = np.asarray(scaler.inverse_transform(split.test_y), dtype=np.float64)
+
+    rmse = compute_rmse(y_true, y_hat)
+    assert math.isfinite(rmse)
+    assert rmse >= 0.0
+
+    y_hat_df = pd.DataFrame(y_hat, columns=pd.Index(top_sids), index=split.test_index)
+    y_df = pd.DataFrame(y_true, columns=pd.Index(top_sids), index=split.test_index)
+
+    anomalies = detect_anomalies(y_df, y_hat_df, freq)
+    assert anomalies
+    assert "1001" in anomalies
+    burst_ts = pd.Timestamp("2005-03-02 06:00:00")
+    assert any(window.start <= burst_ts <= window.end for window in anomalies["1001"])
+
+    meta_alerts = aggregate_meta_alerts(snort_df, anomalies)
+    assert not meta_alerts.empty
+
+    summary = summarize_meta_alerts(snort_df, meta_alerts)
+    assert summary.raw_test_alerts == len(snort_df) // 2
+    assert summary.meta_alert_count >= 1
+    assert 0.0 <= summary.compression_ratio <= 100.0
+    assert summary.spotted_machines >= 2
+    assert summary.spotted_ports >= 2
+    assert summary.most_aggressive_machines
+    assert summary.most_targeted_machines
+
+    matplotlib.use("Agg")
+    figs: list[Figure] = []
+    with plt.rc_context():
+        try:
+            apply_plot_style()
+            figs.append(
+                plot_sid_timeseries(
+                    grouped_df,
+                    title="Synthetic Timeseries per SID (logarithmic scale)",
+                )
+            )
+            figs.append(
+                plot_sid_timeseries(
+                    top_df,
+                    title="Synthetic TOP 3 timeseries per SID (logarithmic scale)",
+                )
+            )
+            figs.append(plot_training_history(result))
+            figs.append(plot_prediction_error(y_df, y_hat_df))
+            figs.append(plot_anomalies(y_df, anomalies))
+            for fig in figs:
+                assert isinstance(fig, Figure)
+                fig.canvas.draw()
+        finally:
+            for fig in figs:
+                plt.close(fig)
+    assert plt.get_fignums() == []
+
+
+def test_notebooks_in_sync() -> None:
+    py_files = sorted(NOTEBOOKS_DIR.glob("*.py"))
+    ipynb_files = sorted(NOTEBOOKS_DIR.glob("*.ipynb"))
+
+    assert py_files, f"No paired .py notebooks found in {NOTEBOOKS_DIR}"
+    assert ipynb_files, f"No .ipynb notebooks found in {NOTEBOOKS_DIR}"
+    assert [path.stem for path in py_files] == EXPECTED_NOTEBOOK_STEMS
+    assert [path.stem for path in ipynb_files] == EXPECTED_NOTEBOOK_STEMS
+
+    for py_path, ipynb_path in zip(py_files, ipynb_files, strict=True):
+        py_nb = jupytext.read(py_path)
+        ipynb_nb = jupytext.read(ipynb_path)
+
+        py_cells = [(cell["cell_type"], cell["source"]) for cell in py_nb["cells"]]
+        ipynb_cells = [(cell["cell_type"], cell["source"]) for cell in ipynb_nb["cells"]]
+        assert py_cells == ipynb_cells, (
+            f"{py_path.name} and {ipynb_path.name} are out of sync; run `jupytext --sync`"
+        )
+
+        code_cells = [cell for cell in ipynb_nb["cells"] if cell["cell_type"] == "code"]
+        assert code_cells, f"{ipynb_path.name} contains no code cells"
+        assert all(cell.get("execution_count") is not None for cell in code_cells), (
+            f"{ipynb_path.name} contains unexecuted code cells"
+        )
+        assert any(cell.get("outputs") for cell in code_cells), (
+            f"{ipynb_path.name} has no executed code cell outputs"
+        )
+        error_outputs = [
+            output
+            for cell in code_cells
+            for output in cell.get("outputs", [])
+            if output.get("output_type") == "error"
+        ]
+        assert error_outputs == [], f"{ipynb_path.name} contains error outputs: {error_outputs}"
