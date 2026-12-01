@@ -67,23 +67,24 @@ Notebooks are paired with `py:percent` scripts via **[Jupytext](https://jupytext
 
 ### Git hooks (`prek`)
 
-Install the pre-commit hooks with **[prek](https://prek.j178.dev/)**:
+Install the `pre-commit` and `pre-push` hooks with **[prek](https://prek.j178.dev/)**:
 
 ```bash
 uv run prek install
 ```
 
-On commit, `prek` verifies `uv.lock`, lints & formats with **Ruff**, syncs paired Jupytext notebooks, and type-checks with **ty**.
+On commit, `prek` runs built-in hygiene/security checks (large-file guard, JSON/TOML/YAML syntax, private-key detection, LF line endings, conflict markers), verifies `uv.lock`, syncs and formats paired Jupytext notebooks (`notebooks/*.py` ↔ `notebooks/*.ipynb`, preserving `.ipynb` outputs), lints/formats with **Ruff**, type-checks with **ty**, and runs the notebook sync & output hygiene gate. On push, `prek` runs the full `pytest -W error` suite.
 
 ### Common commands
 
 ```bash
-uv run ruff check                     # Lint src/, tests/, and notebooks/*.py
-uv run ruff format --check            # Verify formatting
-uv run ty check                       # Static type checking (Astral ty)
-uv run pytest                         # Unit, synthetic pipeline, and Jupytext sync tests
-uv run jupytext --sync notebooks/*.py # Sync paired .py and .ipynb notebooks
-uv run prek run --all-files           # Run all pre-commit gates
+uv run ruff check                          # Lint src/, tests/, and notebooks/*.py
+uv run ruff format --check                 # Verify formatting
+uv run ty check                            # Static type checking (Astral ty)
+uv run pytest -W error                     # Unit, synthetic pipeline, and Jupytext sync tests
+uv run jupytext --sync notebooks/*.py      # Sync paired .py and .ipynb notebooks
+uv run jupyter execute --inplace notebooks/*.ipynb  # Re-execute notebooks headlessly
+uv run prek run --all-files                # Run all pre-commit gates
 ```
 
 ## 🪄 Tech/frameworks used

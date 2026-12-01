@@ -27,17 +27,11 @@ jobs:
       - name: Sync environment
         run: uv sync --locked
 
-      - name: Lint with Ruff
-        run: uv run --no-sync ruff check
-
-      - name: Check formatting with Ruff
-        run: uv run --no-sync ruff format --check
-
-      - name: Type-check with ty
-        run: uv run --no-sync ty check
+      - name: Run prek gates
+        run: uv run --no-sync prek run --all-files
 
       - name: Run pytest
-        run: uv run --no-sync pytest
+        run: uv run --no-sync pytest -W error
 
       - name: Prune uv cache
         run: uv cache prune --ci
