@@ -67,23 +67,24 @@ Notebooks are paired with `py:percent` Python files via **[Jupytext](https://jup
 
 ### Git hooks (`prek`)
 
-Install the pre-commit hooks with **[prek](https://prek.j178.dev/)**:
+Install the `pre-commit` and `pre-push` hooks with **[prek](https://prek.j178.dev/)**:
 
 ```bash
 uv run prek install
 ```
 
-On commit, `prek` verifies `uv.lock`, lints & formats with **Ruff**, syncs paired Jupytext notebooks, and type-checks with **ty**.
+On commit, `prek` runs file checks (large files, JSON/TOML/YAML syntax, private keys, LF line endings, conflict markers), checks `uv.lock`, syncs and formats paired Jupytext notebooks (`notebooks/*.py` and `notebooks/*.ipynb`, keeping `.ipynb` outputs), runs **Ruff** and **ty**, and verifies notebook sync and outputs. On push, `prek` runs `pytest -W error`.
 
 ### Common commands
 
 ```bash
-uv run ruff check                     # Lint src/, tests/, and notebooks/*.py
-uv run ruff format --check            # Verify formatting
-uv run ty check                       # Static type checking (Astral ty)
-uv run pytest                         # Unit, synthetic pipeline, and Jupytext sync tests
-uv run jupytext --sync notebooks/*.py # Sync paired .py and .ipynb notebooks
-uv run prek run --all-files           # Run all pre-commit hooks
+uv run ruff check                          # Lint src/, tests/, and notebooks/*.py
+uv run ruff format --check                 # Verify formatting
+uv run ty check                            # Static type checking (Astral ty)
+uv run pytest -W error                     # Unit, synthetic pipeline, and Jupytext sync tests
+uv run jupytext --sync notebooks/*.py      # Sync paired .py and .ipynb notebooks
+uv run jupyter execute --inplace notebooks/*.ipynb  # Re-run all notebooks
+uv run prek run --all-files                # Run all pre-commit hooks
 ```
 
 ## 🪄 Tech/frameworks used
