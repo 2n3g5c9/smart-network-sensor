@@ -1,5 +1,5 @@
 <div align="center">
-  <img width="512" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/master/img/banner.png" alt="smart-network-sensor">
+  <img width="512" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/banner.png" alt="smart-network-sensor">
 </div>
 
 <p align="center">
@@ -27,7 +27,7 @@
 NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. Here are analyzed 3 public datasets, resulting in a 96–99.7% compression ratio over the number of generated alerts using an LSTM time-series forecaster and residual anomaly detection.
 
 <div align="center">
-  <img width="650" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/master/img/example.png" alt="smart-network-sensor example">
+  <img width="650" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/example.png" alt="smart-network-sensor example">
 </div>
 
 ## 🏁 Getting started
