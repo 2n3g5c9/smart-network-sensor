@@ -7,6 +7,8 @@
     &nbsp; • &nbsp;
     <a href="#-getting-started">Getting started</a>
     &nbsp; • &nbsp;
+    <a href="#-development">Development</a>
+    &nbsp; • &nbsp;
     <a href="#-techframeworks-used">Tech/frameworks used</a>
     &nbsp; • &nbsp;
     <a href="#-license">License</a>
@@ -22,7 +24,7 @@
 
 ## ✍️ Foreword
 
-NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. Here are analyzed 3 public datasets, and resulted in a 96-98% compression ratio over the number of generated alerts.
+NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. Here are analyzed 3 public datasets, resulting in a 96–99.7% compression ratio over the number of generated alerts using an LSTM time-series forecaster and residual anomaly detection.
 
 <div align="center">
   <img width="650" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/master/img/example.png" alt="smart-network-sensor example">
@@ -32,29 +34,69 @@ NIDS sensors can generate a tremendous number of alerts (most often false positi
 
 ### Prerequisites
 
-You must have **[Python 3.7](https://www.python.org/downloads/)** and **[Jupyter](https://jupyter.org/install)** installed, as well as the Python dependencies specific to the project (you can use **[Pipenv](https://github.com/pypa/pipenv)**).
+Install **[uv](https://docs.astral.sh/uv/)** — it automatically provisions **Python 3.15** (pinned in `.python-version`) and manages the project environment and lockfile.
 
 ### Installation
 
-Clone the repository:
+Clone the repository and sync dependencies:
 
-````bash
+```bash
 git clone https://github.com/2n3g5c9/smart-network-sensor && cd smart-network-sensor
-````
+uv sync
+```
 
 ### How to use
 
-Simply install the dependencies and run `jupyter`:
+Launch **JupyterLab** (or classic **Jupyter Notebook**):
 
-````bash
-jupyter notebook
-````
+```bash
+uv run jupyter lab
+# or: uv run jupyter notebook
+```
+
+Open any notebook under `notebooks/`:
+- `notebooks/SotM34.ipynb`
+- `notebooks/Threatglass.ipynb`
+- `notebooks/USMA_CDX_Network.ipynb`
+
+## 🔧 Development
+
+Shared parsing, time-series preparation, PyTorch LSTM forecasting, anomaly detection, meta-alert aggregation, and plotting live in the typed `src/smart_network_sensor/` package (built with `uv_build`).
+
+Notebooks are paired with lightweight `py:percent` scripts via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` ↔ `notebooks/*.ipynb`) to keep diffs clean and minimize review/LLM token usage while preserving rendered `.ipynb` outputs for GitHub. Edit the `.py` files directly and sync them into `.ipynb` with `jupytext --sync`.
+
+### Git hooks (`prek`)
+
+Install the pre-commit hooks with **[prek](https://prek.j178.dev/)**:
+
+```bash
+uv run prek install
+```
+
+On commit, `prek` verifies `uv.lock`, lints & formats with **Ruff**, syncs paired Jupytext notebooks, and type-checks with **ty**.
+
+### Common commands
+
+```bash
+uv run ruff check                     # Lint src/, tests/, and notebooks/*.py
+uv run ruff format --check            # Verify formatting
+uv run ty check                       # Static type checking (Astral ty)
+uv run pytest                         # Unit, synthetic pipeline, and Jupytext sync tests
+uv run jupytext --sync notebooks/*.py # Sync paired .py and .ipynb notebooks
+uv run prek run --all-files           # Run all pre-commit gates
+```
 
 ## 🪄 Tech/frameworks used
 
-- [Jupyter](https://jupyter.org/): Open-source web application that allows you to create and share documents that contain live code, equations, visualizations and narrative text.
-- [Python 3](https://www.python.org/): Programming language that lets you work quickly and integrate systems more effectively.
+- [Python 3.15](https://www.python.org/): Modern typed Python runtime.
+- [uv & uv_build](https://docs.astral.sh/uv/): Fast Python version, dependency, lockfile, and package manager from Astral.
+- [Ruff](https://docs.astral.sh/ruff/): Rust-powered Python linter and formatter from Astral.
+- [ty](https://docs.astral.sh/ty/): Rust-powered static type checker and language server from Astral.
+- [prek](https://prek.j178.dev/): Fast Rust git-hook runner gating linting, type checking, lockfile integrity, and Jupytext sync.
+- [PyTorch](https://pytorch.org/): Deep learning framework powering the LSTM alert forecaster.
+- [JupyterLab](https://jupyter.org/) & [Jupytext](https://jupytext.readthedocs.io/): Interactive notebooks paired with clean `py:percent` Python scripts.
+- [Pandas](https://pandas.pydata.org/), [NumPy](https://numpy.org/), [scikit-learn](https://scikit-learn.org/), & [Matplotlib](https://matplotlib.org/): Data analysis, scaling/metrics, and visualization.
 
 ## 📃 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
