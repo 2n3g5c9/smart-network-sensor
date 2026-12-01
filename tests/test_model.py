@@ -1,6 +1,7 @@
+import copy
 import inspect
 from dataclasses import FrozenInstanceError
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ import torch
 from numpy.typing import NDArray
 from torch import nn
 
+from smart_network_sensor import model as model_module
 from smart_network_sensor.model import (
     LSTMForecaster,
     TrainingConfig,
@@ -76,8 +78,9 @@ def test_training_config_defaults_and_immutability() -> None:
     assert zero_delta.min_delta == 0.0
     assert zero_delta.seed == 0
 
+    field_name = "max_epochs"
     with pytest.raises(FrozenInstanceError):
-        cast(Any, cfg).max_epochs = 10
+        setattr(cfg, field_name, 10)
 
 
 @pytest.mark.parametrize(
@@ -119,6 +122,8 @@ def test_training_config_defaults_and_immutability() -> None:
         ({"device": ""}, "device"),
         ({"device": "   "}, "device"),
         ({"device": "bogus"}, "device"),
+        ({"device": "meta"}, "meta"),
+        ({"device": "meta:0"}, "meta"),
     ],
 )
 def test_training_config_validates_hyperparameters(
@@ -260,7 +265,7 @@ def test_train_forecaster_restores_strictly_better_earlier_checkpoint() -> None:
     assert evaluated_mae < result.val_losses[-1]
 
 
-def test_train_forecaster_handles_multistep_and_non_contiguous_inputs() -> None:
+def test_train_forecaster_handles_multistep_non_contiguous_negative_stride_and_readonly() -> None:
     x, y = _synthetic_sequence(n_samples=24, n_features=2, seq_len=3)
     # Strided slices are non-C-contiguous
     non_contig_x = x[::2]
@@ -274,6 +279,64 @@ def test_train_forecaster_handles_multistep_and_non_contiguous_inputs() -> None:
     assert preds.shape == non_contig_y.shape
     assert preds.dtype == np.float64
     assert preds.flags.c_contiguous
+
+    # Negative-stride and read-only views must convert cleanly under -W error
+    neg_x = x[::-1]
+    neg_y = y[::-1]
+    readonly_x = x.copy()
+    readonly_y = y.copy()
+    readonly_x.flags.writeable = False
+    readonly_y.flags.writeable = False
+
+    neg_result = train_forecaster(neg_x, neg_y, config=cfg)
+    ro_result = train_forecaster(readonly_x, readonly_y, config=cfg)
+    neg_preds = predict_forecaster(neg_result.model, neg_x)
+    ro_preds = predict_forecaster(ro_result.model, readonly_x)
+    assert neg_preds.shape == neg_y.shape
+    assert ro_preds.shape == readonly_y.shape
+    assert neg_preds.flags.c_contiguous
+    assert ro_preds.flags.c_contiguous
+
+
+def test_train_forecaster_raises_on_initial_epoch_non_finite_divergence() -> None:
+    train_x = np.ones((8, 1, 2), dtype=np.float64)
+    train_y = np.ones((8, 2), dtype=np.float64)
+    cfg = TrainingConfig(max_epochs=10, neurons=16, batch_size=8, learning_rate=3e37, seed=0)
+
+    with pytest.raises(ValueError, match="diverged with non-finite loss"):
+        train_forecaster(train_x, train_y, config=cfg)
+
+
+def test_train_forecaster_stops_immediately_and_restores_best_state_on_later_divergence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    train_x, train_y = _synthetic_sequence(n_samples=16, n_features=2)
+    real_l1 = nn.L1Loss()
+    eval_calls = 0
+
+    class _DivergingL1Loss(nn.Module):
+        def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+            nonlocal eval_calls
+            if not torch.is_grad_enabled():
+                eval_calls += 1
+                if eval_calls >= 2:
+                    return torch.tensor(float("nan"), device=pred.device)
+            return real_l1(pred, target)
+
+    monkeypatch.setattr(model_module.nn, "L1Loss", _DivergingL1Loss)
+    cfg = TrainingConfig(max_epochs=100, neurons=8, batch_size=16, patience=50, seed=3)
+    result = train_forecaster(train_x, train_y, config=cfg)
+
+    assert result.epochs_run == 1
+    assert eval_calls == 2
+    assert np.isfinite(result.best_loss)
+    assert all(np.isfinite(loss) for loss in result.train_losses)
+
+    preds = predict_forecaster(result.model, train_x)
+    assert np.isfinite(preds).all()
+    assert float(np.mean(np.abs(preds - train_y))) == pytest.approx(
+        result.best_loss, rel=1e-5, abs=1e-6
+    )
 
 
 def test_train_forecaster_validates_input_shapes_and_finiteness() -> None:
@@ -364,7 +427,9 @@ def test_predict_forecaster_output_contract_and_preserves_model_state() -> None:
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS device unavailable")
-def test_predict_forecaster_cross_device_does_not_mutate_model_device() -> None:
+def test_predict_forecaster_cross_device_does_not_mutate_model_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     model = LSTMForecaster(n_features=2, neurons=8)
     x, _ = _synthetic_sequence(n_samples=6, n_features=2)
 
@@ -376,8 +441,50 @@ def test_predict_forecaster_cross_device_does_not_mutate_model_device() -> None:
     assert preds_mps.flags.c_contiguous
     np.testing.assert_allclose(preds_mps, preds_cpu, rtol=1e-4, atol=1e-5)
 
+    # Canonicalized device comparison: device="mps" on an mps:0 model must not deepcopy
+    mps_model = copy.deepcopy(model).to(torch.device("mps"))
 
-def test_predict_forecaster_validates_inputs() -> None:
+    def _fail_deepcopy(_obj: Any, _memo: Any = None) -> Any:
+        raise AssertionError("copy.deepcopy should not be called when already on target device")
+
+    monkeypatch.setattr(model_module.copy, "deepcopy", _fail_deepcopy)
+    preds_same_mps = predict_forecaster(mps_model, x, device="mps")
+    np.testing.assert_allclose(preds_same_mps, preds_mps, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS device unavailable")
+def test_train_forecaster_mps_is_deterministic_and_preserves_rng() -> None:
+    train_x, train_y = _synthetic_sequence(n_samples=20, n_features=2)
+    cfg = TrainingConfig(
+        max_epochs=8,
+        neurons=8,
+        batch_size=10,
+        patience=8,
+        seed=21,
+        device="mps",
+    )
+
+    torch.default_generator.manual_seed(777)
+    torch.mps.manual_seed(888)
+    cpu_before = torch.get_rng_state().clone()
+    mps_before = torch.mps.get_rng_state().clone()
+
+    res1 = train_forecaster(train_x, train_y, config=cfg)
+    assert torch.equal(torch.get_rng_state(), cpu_before)
+    assert torch.equal(torch.mps.get_rng_state(), mps_before)
+    assert next(res1.model.parameters()).device.type == "mps"
+
+    res2 = train_forecaster(train_x, train_y, config=cfg)
+    assert res1.train_losses == pytest.approx(res2.train_losses, rel=1e-5, abs=1e-6)
+    np.testing.assert_allclose(
+        predict_forecaster(res1.model, train_x),
+        predict_forecaster(res2.model, train_x),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+def test_predict_forecaster_validates_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     model = LSTMForecaster(n_features=2, neurons=8)
     x, _ = _synthetic_sequence(n_samples=5, n_features=2)
 
@@ -404,13 +511,22 @@ def test_predict_forecaster_validates_inputs() -> None:
 
     x_overflow = x.copy()
     x_overflow[0, 0, 0] = 1e308
+
+    def _fail_deepcopy(_obj: Any, _memo: Any = None) -> Any:
+        raise AssertionError("copy.deepcopy must not run before input validation")
+
+    monkeypatch.setattr(model_module.copy, "deepcopy", _fail_deepcopy)
     with pytest.raises(ValueError, match="float32"):
-        predict_forecaster(model, x_overflow)
+        predict_forecaster(model, x_overflow, device="cuda")
 
     with pytest.raises(ValueError, match="device"):
         predict_forecaster(model, x, device="  ")
     with pytest.raises(ValueError, match="device"):
         predict_forecaster(model, x, device="bogus")
+    with pytest.raises(ValueError, match="meta"):
+        predict_forecaster(model, x, device="meta")
+    with pytest.raises(ValueError, match="meta"):
+        predict_forecaster(model, x, device="meta:0")
 
 
 def test_compute_rmse_known_value_and_1d_support() -> None:
@@ -421,6 +537,11 @@ def test_compute_rmse_known_value_and_1d_support() -> None:
     assert isinstance(rmse, float)
     assert rmse == pytest.approx(np.sqrt(0.5))
     assert compute_rmse(y_true, y_true) == pytest.approx(0.0)
+
+    # Asymmetric 2D errors lock in sklearn's multioutput="uniform_average"
+    # (mean of per-column RMSEs: 0.5 * (sqrt(2) + 0.0) = sqrt(2)/2, vs global RMSE = 1.0)
+    y_pred_asym = np.array([[3.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+    assert compute_rmse(y_true, y_pred_asym) == pytest.approx(np.sqrt(2.0) / 2.0)
 
     # 1D arrays also supported cleanly
     rmse_1d = compute_rmse(
