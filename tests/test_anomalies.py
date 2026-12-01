@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -13,17 +13,18 @@ from smart_network_sensor.anomalies import (
     detect_anomalies,
     summarize_meta_alerts,
 )
+from smart_network_sensor.timeseries import Frequency
 
 
 def _make_alert_row(
-    date: datetime,
+    date: Any,
     *,
     gid: str = "1",
     sid: str = "100",
     rev: str = "1",
-    description: str = "Port Scan",
+    description: str | None = "Port Scan",
     classification: str | None = "Attempted Recon",
-    priority: str = "2",
+    priority: str | None = "2",
     ip_src: str = "10.0.0.1",
     p_src: str | None = "12345",
     ip_dst: str = "10.0.0.2",
@@ -62,7 +63,7 @@ def test_meta_alert_columns_and_window_hashability() -> None:
     ],
 )
 def test_detect_anomalies_single_point_spike_uses_minimum_window(
-    freq: str,
+    freq: Frequency,
     expected_delta: timedelta,
 ) -> None:
     index = pd.date_range("2020-01-01", periods=30, freq=freq)
@@ -71,12 +72,25 @@ def test_detect_anomalies_single_point_spike_uses_minimum_window(
     actual_vals[10] = 50.0
     actual = pd.DataFrame({"100": actual_vals}, index=index)
 
-    anomalies = detect_anomalies(actual, predicted, freq=cast(Any, freq), sigma=3.0)
+    anomalies = detect_anomalies(actual, predicted, freq=freq, sigma=3.0)
 
     assert list(anomalies.keys()) == ["100"]
     assert anomalies["100"] == [
         AnomalyWindow(start=index[10], end=index[10] + expected_delta),
     ]
+
+    # Spike on final timestamp index[-1] still opens a full minimum-width window
+    tail_vals = [1.0] * 30
+    tail_vals[-1] = 50.0
+    tail_anomalies = detect_anomalies(
+        pd.DataFrame({"100": tail_vals}, index=index),
+        predicted,
+        freq=freq,
+        sigma=3.0,
+    )
+    assert tail_anomalies == {
+        "100": [AnomalyWindow(start=index[-1], end=index[-1] + expected_delta)],
+    }
 
 
 def test_detect_anomalies_extends_two_and_three_contiguous_hourly_spikes() -> None:
@@ -236,13 +250,28 @@ def test_detect_anomalies_handles_constant_error_and_nan_std_safely() -> None:
     empty_cols = pd.DataFrame(index=index)
     assert detect_anomalies(empty_cols, empty_cols.copy(), freq="h") == {}
 
-    # Isolated NaN values must never trigger false anomalies, while real spikes still detect
+    # Isolated NaN values must never trigger false anomalies, while real spikes still detect;
+    # inf and all-NaN sibling columns are skipped cleanly without hiding valid SID spikes
     mixed_actual = [0.0] * 30
     mixed_actual[5] = float("nan")
     mixed_actual[15] = 50.0
     mixed_res = detect_anomalies(
-        pd.DataFrame({"100": mixed_actual}, index=index),
-        pd.DataFrame({"100": [0.0] * 30}, index=index),
+        pd.DataFrame(
+            {
+                "has_inf": [1.0] * 29 + [float("inf")],
+                "all_nan": [np.nan] * 30,
+                "100": mixed_actual,
+            },
+            index=index,
+        ),
+        pd.DataFrame(
+            {
+                "has_inf": [1.0] * 30,
+                "all_nan": [0.0] * 30,
+                "100": [0.0] * 30,
+            },
+            index=index,
+        ),
         freq="h",
     )
     assert mixed_res == {"100": [AnomalyWindow(start=index[15], end=index[16])]}
@@ -363,13 +392,32 @@ def test_aggregate_meta_alerts_returns_typed_empty_dataframe() -> None:
 
     # Alerts with null Description inside window yield typed empty DataFrame
     null_desc_alerts = pd.DataFrame(
-        [_make_alert_row(start + timedelta(minutes=10), description=cast(Any, None))]
+        [_make_alert_row(start + timedelta(minutes=10), description=None)]
     )
     empty_from_null_keys = aggregate_meta_alerts(null_desc_alerts, {"100": [window]})
     assert empty_from_null_keys.empty
     assert isinstance(empty_from_null_keys.index, pd.MultiIndex)
     assert list(empty_from_null_keys.index.names) == ["Description", "Priority"]
     assert list(empty_from_null_keys.columns) == list(META_ALERT_COLUMNS)
+
+    # NaT, zero-width, and reversed windows are skipped safely
+    valid_alert = pd.DataFrame([_make_alert_row(start + timedelta(minutes=10))])
+    nat: Any = pd.NaT
+    invalid_windows = [
+        AnomalyWindow(start=nat, end=pd.Timestamp(start + timedelta(hours=1))),
+        AnomalyWindow(start=pd.Timestamp(start), end=nat),
+        AnomalyWindow(start=nat, end=nat),
+        AnomalyWindow(
+            start=pd.Timestamp(start + timedelta(hours=1)),
+            end=pd.Timestamp(start),
+        ),
+        AnomalyWindow(start=pd.Timestamp(start), end=pd.Timestamp(start)),
+    ]
+    empty_from_invalid_windows = aggregate_meta_alerts(valid_alert, {"100": invalid_windows})
+    assert empty_from_invalid_windows.empty
+    assert isinstance(empty_from_invalid_windows.index, pd.MultiIndex)
+    assert list(empty_from_invalid_windows.index.names) == ["Description", "Priority"]
+    assert list(empty_from_invalid_windows.columns) == list(META_ALERT_COLUMNS)
 
 
 def test_aggregate_meta_alerts_frozensets_deduplication_and_null_stripping() -> None:
@@ -440,6 +488,26 @@ def test_aggregate_meta_alerts_frozensets_deduplication_and_null_stripping() -> 
     minimal_alerts = alerts[["Description", "Priority", *META_ALERT_COLUMNS]]
     minimal_meta = aggregate_meta_alerts(minimal_alerts, {"100": [window]})
     pd.testing.assert_frame_equal(minimal_meta, meta)
+
+    # Unsorted alerts (including a NaT row) fall back to boolean masking with identical output
+    unsorted_rows = [
+        _make_alert_row(
+            t3,
+            description="ICMP Ping",
+            priority="3",
+            ip_src="10.0.0.9",
+            p_src=None,
+            ip_dst="10.0.0.10",
+            p_dst=None,
+        ),
+        _make_alert_row(pd.NaT, description="Should Be Ignored", priority="1"),
+        _make_alert_row(t2, ip_dst="10.0.0.3", p_src=None, p_dst="443"),
+        _make_alert_row(t1, p_src="12345", p_dst="80"),
+    ]
+    unsorted_alerts = pd.DataFrame(unsorted_rows)
+    assert not unsorted_alerts["Date"].is_monotonic_increasing
+    unsorted_meta = aggregate_meta_alerts(unsorted_alerts, {"100": [window]})
+    pd.testing.assert_frame_equal(unsorted_meta, meta)
 
 
 def test_aggregate_meta_alerts_deduplicates_overlapping_windows_and_preserves_distinct_alerts() -> (
@@ -684,6 +752,13 @@ def test_summarize_meta_alerts_validates_non_empty_meta_columns() -> None:
     bad_meta = pd.DataFrame({"IPsrc": [frozenset({"1.1.1.1"})]})
     with pytest.raises(ValueError, match="missing required columns"):
         summarize_meta_alerts(raw, bad_meta)
+
+    # Rows with 0 columns has .empty == True but len == 5 -> must fail column validation
+    zero_col_meta = pd.DataFrame(index=range(5))
+    assert zero_col_meta.empty
+    assert len(zero_col_meta) == 5
+    with pytest.raises(ValueError, match="missing required columns"):
+        summarize_meta_alerts(raw, zero_col_meta)
 
     dup_meta = pd.DataFrame(
         [[frozenset({"1.1.1.1"}), frozenset({"1.1.1.1"}), frozenset(), frozenset(), frozenset()]],
