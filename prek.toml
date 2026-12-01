@@ -1,0 +1,51 @@
+default_stages = ["pre-commit"]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+    { id = "check-merge-conflict" },
+    { id = "check-toml" },
+    { id = "check-yaml" },
+    { id = "end-of-file-fixer", exclude = "^(data/|notebooks/.*\\.ipynb$|img/)" },
+    { id = "trailing-whitespace", exclude = "^(data/|notebooks/.*\\.ipynb$|img/)" },
+]
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "uv-lock"
+name = "uv lock --check"
+language = "system"
+entry = "uv lock --check"
+files = "^(pyproject\\.toml|uv\\.lock)$"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "ruff-check"
+name = "ruff check"
+language = "system"
+entry = "uv run ruff check --fix --exit-non-zero-on-fix"
+files = "^(src|tests|notebooks)/.*\\.py$"
+
+[[repos.hooks]]
+id = "ruff-format"
+name = "ruff format"
+language = "system"
+entry = "uv run ruff format"
+files = "^(src|tests|notebooks)/.*\\.py$"
+
+[[repos.hooks]]
+id = "jupytext-sync"
+name = "jupytext sync"
+language = "system"
+entry = "uv run jupytext --sync"
+files = "^notebooks/.*\\.(py|ipynb)$"
+
+[[repos.hooks]]
+id = "ty-check"
+name = "ty check"
+language = "system"
+entry = "uv run ty check"
+files = "^(src|tests|notebooks)/.*\\.py$"
+pass_filenames = false
