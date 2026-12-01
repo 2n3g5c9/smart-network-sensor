@@ -63,10 +63,13 @@ def _validate_device(device: str | None) -> None:
         msg = f"device must be a non-empty device string or None, got {device!r}"
         raise ValueError(msg)
     try:
-        torch.device(device)
+        parsed = torch.device(device)
     except (RuntimeError, ValueError) as exc:
         msg = f"Invalid device {device!r}: {exc}"
         raise ValueError(msg) from exc
+    if parsed.type == "meta":
+        msg = f"Unsupported device {device!r}: 'meta' tensors carry no data"
+        raise ValueError(msg)
 
 
 class LSTMForecaster(nn.Module):
@@ -206,6 +209,10 @@ def _to_float32_tensor(
     return torch.as_tensor(contig, dtype=torch.float32, device=device)
 
 
+def _clone_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    return {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
+
+
 @contextmanager
 def _seeded_rng(seed: int, device: torch.device) -> Generator[None]:
     if device.type == "cpu":
@@ -213,14 +220,20 @@ def _seeded_rng(seed: int, device: torch.device) -> Generator[None]:
             torch.default_generator.manual_seed(seed)
             yield
     elif device.type == "cuda":
-        cuda_devices = list(range(torch.cuda.device_count()))
-        with torch.random.fork_rng(devices=cuda_devices, device_type="cuda"):
-            torch.manual_seed(seed)
-            torch.cuda.manual_seed_all(seed)
+        with torch.random.fork_rng(devices=[device], device_type="cuda"):
+            torch.default_generator.manual_seed(seed)
+            with torch.cuda.device(device):
+                torch.cuda.manual_seed(seed)
+            yield
+    elif device.type == "mps":
+        with torch.random.fork_rng(devices=[device], device_type="mps"):
+            torch.default_generator.manual_seed(seed)
+            torch.mps.manual_seed(seed)
             yield
     else:
         with torch.random.fork_rng(devices=[device], device_type=device.type):
-            torch.manual_seed(seed)
+            torch.default_generator.manual_seed(seed)
+            torch.get_device_module(device.type).manual_seed(seed)
             yield
 
 
@@ -241,16 +254,17 @@ def train_forecaster(
     y_train_t = _to_float32_tensor(ty, name="train_y", device=device)
     x_val_t = _to_float32_tensor(vx, name="val_x", device=device) if vx is not None else None
     y_val_t = _to_float32_tensor(vy, name="val_y", device=device) if vy is not None else None
+    target_device = x_train_t.device
 
-    with _seeded_rng(config.seed, device):
-        model = LSTMForecaster(n_features=n_features, neurons=config.neurons).to(device)
+    with _seeded_rng(config.seed, target_device):
+        model = LSTMForecaster(n_features=n_features, neurons=config.neurons).to(target_device)
         criterion = nn.L1Loss()
         optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
 
         train_losses: list[float] = []
         val_losses: list[float] = []
         best_loss = float("inf")
-        best_state = copy.deepcopy(model.state_dict())
+        best_state: dict[str, torch.Tensor] | None = None
         stale_epochs = 0
 
         for _ in range(config.max_epochs):
@@ -266,24 +280,36 @@ def train_forecaster(
             model.eval()
             with torch.no_grad():
                 epoch_train_loss = float(criterion(model(x_train_t), y_train_t).item())
-                train_losses.append(epoch_train_loss)
 
                 if x_val_t is not None and y_val_t is not None:
-                    epoch_val_loss = float(criterion(model(x_val_t), y_val_t).item())
-                    val_losses.append(epoch_val_loss)
+                    epoch_val_loss: float | None = float(criterion(model(x_val_t), y_val_t).item())
                     monitored = epoch_val_loss
                 else:
+                    epoch_val_loss = None
                     monitored = epoch_train_loss
+
+            if not math.isfinite(epoch_train_loss) or not math.isfinite(monitored):
+                if best_state is None:
+                    msg = "Training diverged with non-finite loss"
+                    raise ValueError(msg)
+                break
+
+            train_losses.append(epoch_train_loss)
+            if epoch_val_loss is not None:
+                val_losses.append(epoch_val_loss)
 
             if best_loss - monitored > config.min_delta:
                 best_loss = monitored
-                best_state = copy.deepcopy(model.state_dict())
+                best_state = _clone_state_dict(model)
                 stale_epochs = 0
             else:
                 stale_epochs += 1
                 if stale_epochs >= config.patience:
                     break
 
+        if best_state is None:
+            msg = "Training diverged with non-finite loss"
+            raise ValueError(msg)
         model.load_state_dict(best_state)
         model.eval()
 
@@ -315,18 +341,18 @@ def predict_forecaster(
 
     model_device = next(model.parameters()).device
     target_device = torch.device(device) if device is not None else model_device
+    inputs = _to_float32_tensor(test_arr, name="test_x", device=target_device)
 
-    if target_device == model_device:
+    if inputs.device == model_device:
         eval_model = model
         was_training = model.training
     else:
-        eval_model = copy.deepcopy(model).to(target_device)
+        eval_model = copy.deepcopy(model).to(inputs.device)
         was_training = False
 
     try:
         eval_model.eval()
         with torch.no_grad():
-            inputs = _to_float32_tensor(test_arr, name="test_x", device=target_device)
             preds = eval_model(inputs).detach().cpu().numpy()
     finally:
         if eval_model is model:
@@ -336,7 +362,12 @@ def predict_forecaster(
 
 
 def compute_rmse(y_true: NDArray[np.float64], y_pred: NDArray[np.float64]) -> float:
-    """Compute root mean squared error between ground truth and predictions."""
+    """Compute root mean squared error via ``sklearn.metrics.root_mean_squared_error``.
+
+    For 2D multi-output inputs this uses scikit-learn's default
+    ``multioutput="uniform_average"`` behavior (the arithmetic mean of per-output
+    RMSEs rather than a single flattened global RMSE).
+    """
     true_arr = np.asarray(y_true, dtype=np.float64)
     pred_arr = np.asarray(y_pred, dtype=np.float64)
 
