@@ -38,6 +38,16 @@ dev = [
 [tool.uv]
 default-groups = ["dev"]
 
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
+
 [tool.jupytext]
 formats = "ipynb,py:percent"
 notebook_metadata_filter = "-jupytext.text_representation.jupytext_version"
@@ -46,7 +56,7 @@ cell_metadata_filter = "-all"
 [tool.ruff]
 target-version = "py315"
 line-length = 100
-extend-exclude = ["notebooks/*.ipynb", "*.md"]
+extend-exclude = ["notebooks/**/*.ipynb", "*.md"]
 
 [tool.ruff.lint]
 select = [
@@ -65,7 +75,7 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"notebooks/*.py" = ["B018"]
+"notebooks/*.py" = ["B018", "E501"]
 
 [tool.ty.environment]
 python-version = "3.15"
@@ -73,8 +83,8 @@ root = ["./src"]
 
 [tool.ty.src]
 include = ["src", "tests", "notebooks"]
-exclude = ["notebooks/*.ipynb"]
+exclude = ["notebooks/**/*.ipynb"]
 
-[tool.pytest.ini_options]
+[tool.pytest]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers"]
