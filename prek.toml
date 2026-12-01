@@ -25,27 +25,30 @@ pass_filenames = false
 id = "ruff-check"
 name = "ruff check"
 language = "system"
-entry = "uv run ruff check --fix --exit-non-zero-on-fix"
+entry = "uv run --locked ruff check --fix --exit-non-zero-on-fix"
 files = "^(src|tests|notebooks)/.*\\.py$"
+require_serial = true
 
 [[repos.hooks]]
 id = "ruff-format"
 name = "ruff format"
 language = "system"
-entry = "uv run ruff format"
+entry = "uv run --locked ruff format"
 files = "^(src|tests|notebooks)/.*\\.py$"
+require_serial = true
 
 [[repos.hooks]]
 id = "jupytext-sync"
 name = "jupytext sync"
 language = "system"
-entry = "uv run jupytext --sync"
+entry = "uv run --locked jupytext --sync --pre-commit-mode"
 files = "^notebooks/.*\\.(py|ipynb)$"
+require_serial = true
 
 [[repos.hooks]]
 id = "ty-check"
 name = "ty check"
 language = "system"
-entry = "uv run ty check"
+entry = "uv run --locked ty check"
 files = "^(src|tests|notebooks)/.*\\.py$"
 pass_filenames = false
