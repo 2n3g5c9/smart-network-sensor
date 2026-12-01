@@ -2,13 +2,16 @@
 
 import math
 from collections.abc import Mapping, Sequence
+from datetime import tzinfo
 from typing import Final
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from matplotlib.ticker import MaxNLocator
 from numpy.typing import NDArray
 
 from smart_network_sensor.anomalies import AnomalyWindow
@@ -40,9 +43,20 @@ def _validate_figsize(figsize: tuple[float, float]) -> tuple[float, float]:
 
 
 def _validate_non_empty_frame(frame: pd.DataFrame, name: str) -> NDArray[np.float64]:
+    if isinstance(frame.index, pd.MultiIndex):
+        msg = f"{name} must not have a MultiIndex"
+        raise TypeError(msg)
     if frame.empty:
         msg = f"{name} must not be empty"
         raise ValueError(msg)
+    for dtype in frame.dtypes:
+        if (
+            pd.api.types.is_complex_dtype(dtype)
+            or pd.api.types.is_datetime64_any_dtype(dtype)
+            or pd.api.types.is_timedelta64_dtype(dtype)
+        ):
+            msg = f"{name} must contain real numeric values, got dtype {dtype}"
+            raise ValueError(msg)
     try:
         return frame.to_numpy(dtype=np.float64, na_value=np.nan)
     except (TypeError, ValueError) as exc:
@@ -74,7 +88,7 @@ def _validate_prediction_frames(
 def _validate_anomaly_spans(
     anomalies: Mapping[str, Sequence[AnomalyWindow]],
     *,
-    index_tz: object,
+    index_tz: tzinfo | None,
 ) -> list[tuple[float, float]]:
     index_is_aware = index_tz is not None
     spans: list[tuple[float, float]] = []
@@ -83,8 +97,8 @@ def _validate_anomaly_spans(
             if pd.isna(window.start) or pd.isna(window.end):
                 msg = f"AnomalyWindow timestamps must not be NaT, got {window!r}"
                 raise ValueError(msg)
-            if (window.start.tz is not None) != index_is_aware or (
-                window.end.tz is not None
+            if (window.start.tzinfo is not None) != index_is_aware or (
+                window.end.tzinfo is not None
             ) != index_is_aware:
                 msg = (
                     "AnomalyWindow timezone awareness must match actual.index, "
@@ -103,6 +117,27 @@ def _validate_anomaly_spans(
     return spans
 
 
+def _plot_indexed_series(
+    ax: Axes,
+    index: pd.Index,
+    values: NDArray[np.float64],
+    *,
+    title: str,
+) -> None:
+    if isinstance(index, pd.DatetimeIndex) and index.tz is not None:
+        valid = np.asarray(index.notna(), dtype=bool)
+        x_values = np.full(len(index), np.nan, dtype=np.float64)
+        if bool(valid.any()):
+            x_values[valid] = np.asarray(mdates.date2num(index[valid]), dtype=np.float64)
+        ax.xaxis_date(index.tz)
+        ax.plot(x_values, values)
+    else:
+        ax.plot(index, values)
+    ax.set_title(title)
+    if index.name is not None and str(index.name):
+        ax.set_xlabel(str(index.name))
+
+
 def plot_sid_timeseries(
     df: pd.DataFrame,
     *,
@@ -115,6 +150,10 @@ def plot_sid_timeseries(
     values = _validate_non_empty_frame(df, "df")
     if log_scale:
         valid_rows = np.asarray(df.index.notna(), dtype=bool)
+        if pd.api.types.is_numeric_dtype(df.index) and not pd.api.types.is_complex_dtype(df.index):
+            valid_rows = valid_rows & np.isfinite(
+                df.index.to_numpy(dtype=np.float64, na_value=np.nan)
+            )
         plotted = values[valid_rows]
         if not bool(np.any(np.isfinite(plotted) & (plotted > 0.0))):
             msg = "Cannot apply log scale when data has no positive values"
@@ -122,10 +161,7 @@ def plot_sid_timeseries(
 
     fig, ax = plt.subplots(figsize=validated_figsize)
     try:
-        ax.plot(df.index, values)
-        ax.set_title(title)
-        if df.index.name:
-            ax.set_xlabel(str(df.index.name))
+        _plot_indexed_series(ax, df.index, values, title=title)
         if log_scale:
             ax.set_yscale("log")
     except Exception:
@@ -141,7 +177,7 @@ def plot_training_history(
 ) -> Figure:
     """Plot LSTM training (and optional validation) MAE loss curves."""
     validated_figsize = _validate_figsize(figsize)
-    if not result.train_losses:
+    if len(result.train_losses) == 0:
         msg = "result.train_losses must not be empty"
         raise ValueError(msg)
 
@@ -151,7 +187,7 @@ def plot_training_history(
         raise ValueError(msg)
 
     val_losses: NDArray[np.float64] | None = None
-    if result.val_losses:
+    if len(result.val_losses) > 0:
         val_losses = np.asarray(result.val_losses, dtype=np.float64)
         if not np.isfinite(val_losses).all():
             msg = "result.val_losses must contain only finite values"
@@ -171,6 +207,7 @@ def plot_training_history(
         ax.set_title(f"LSTM Training Loss (stopped at epoch {result.epochs_run})")
         ax.set_xlabel("Epoch")
         ax.set_ylabel("MAE Loss")
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         ax.legend()
     except Exception:
         plt.close(fig)
@@ -192,10 +229,7 @@ def plot_prediction_error(
 
     fig, ax = plt.subplots(figsize=validated_figsize)
     try:
-        ax.plot(actual.index, errors)
-        ax.set_title("Prediction Error")
-        if actual.index.name:
-            ax.set_xlabel(str(actual.index.name))
+        _plot_indexed_series(ax, actual.index, errors, title="Prediction Error")
     except Exception:
         plt.close(fig)
         raise
@@ -218,10 +252,12 @@ def plot_anomalies(
 
     fig, ax = plt.subplots(figsize=validated_figsize)
     try:
-        ax.plot(actual.index, values)
-        ax.set_title("Anomaly detection on NIDS alerts")
-        if actual.index.name:
-            ax.set_xlabel(str(actual.index.name))
+        _plot_indexed_series(
+            ax,
+            actual.index,
+            values,
+            title="Anomaly detection on NIDS alerts",
+        )
         for xmin, xmax in spans:
             ax.axvspan(xmin, xmax, color="red", alpha=0.1)
     except Exception:
