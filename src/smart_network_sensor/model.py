@@ -1,0 +1,359 @@
+"""PyTorch LSTM forecaster for multivariate NIDS alert time series."""
+
+import copy
+import math
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Final
+
+import numpy as np
+import torch
+from numpy.typing import NDArray
+from sklearn.metrics import root_mean_squared_error
+from torch import nn
+
+_MIN_TORCH_SEED: Final[int] = -(2**63)
+_MAX_TORCH_SEED: Final[int] = 2**64 - 1
+_FLOAT32_MAX: Final[float] = float(np.finfo(np.float32).max)
+
+
+def _validate_positive_int(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        msg = f"{name} must be an integer >= 1, got {value!r}"
+        raise ValueError(msg)
+
+
+def _validate_positive_float(value: float, name: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value <= 0.0
+    ):
+        msg = f"{name} must be a finite number > 0, got {value!r}"
+        raise ValueError(msg)
+
+
+def _validate_non_negative_float(value: float, name: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value < 0.0
+    ):
+        msg = f"{name} must be a finite number >= 0, got {value!r}"
+        raise ValueError(msg)
+
+
+def _validate_seed(seed: int) -> None:
+    if (
+        isinstance(seed, bool)
+        or not isinstance(seed, int)
+        or not _MIN_TORCH_SEED <= seed <= _MAX_TORCH_SEED
+    ):
+        msg = f"seed must be an integer in [{_MIN_TORCH_SEED}, {_MAX_TORCH_SEED}], got {seed!r}"
+        raise ValueError(msg)
+
+
+def _validate_device(device: str | None) -> None:
+    if device is None:
+        return
+    if not isinstance(device, str) or not device.strip():
+        msg = f"device must be a non-empty device string or None, got {device!r}"
+        raise ValueError(msg)
+    try:
+        torch.device(device)
+    except (RuntimeError, ValueError) as exc:
+        msg = f"Invalid device {device!r}: {exc}"
+        raise ValueError(msg) from exc
+
+
+class LSTMForecaster(nn.Module):
+    """Single-layer LSTM followed by a linear projection across all SIDs."""
+
+    def __init__(self, n_features: int, neurons: int = 50) -> None:
+        super().__init__()
+        _validate_positive_int(n_features, "n_features")
+        _validate_positive_int(neurons, "neurons")
+        self.lstm = nn.LSTM(input_size=n_features, hidden_size=neurons, batch_first=True)
+        self.head = nn.Linear(neurons, n_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        sequence_out, _ = self.lstm(x)
+        return self.head(sequence_out[:, -1, :])
+
+
+@dataclass(frozen=True)
+class TrainingConfig:
+    """Hyperparameters and reproducibility controls for LSTM training."""
+
+    max_epochs: int = 2000
+    neurons: int = 50
+    batch_size: int = 72
+    learning_rate: float = 1e-3
+    patience: int = 100
+    min_delta: float = 1e-5
+    seed: int = 42
+    device: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_positive_int(self.max_epochs, "max_epochs")
+        _validate_positive_int(self.neurons, "neurons")
+        _validate_positive_int(self.batch_size, "batch_size")
+        _validate_positive_float(self.learning_rate, "learning_rate")
+        _validate_positive_int(self.patience, "patience")
+        _validate_non_negative_float(self.min_delta, "min_delta")
+        _validate_seed(self.seed)
+        _validate_device(self.device)
+
+
+_DEFAULT_TRAINING_CONFIG: Final[TrainingConfig] = TrainingConfig()
+
+
+@dataclass(frozen=True)
+class TrainingResult:
+    """Trained model and epoch-level loss curves."""
+
+    model: LSTMForecaster
+    train_losses: list[float]
+    val_losses: list[float]
+    epochs_run: int
+    best_loss: float
+
+
+def _validate_3d_array(values: NDArray[np.float64], name: str) -> NDArray[np.float64]:
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 3:
+        msg = f"{name} must be a 3D array (samples, timesteps, features), got shape {array.shape}"
+        raise ValueError(msg)
+    if array.shape[0] == 0 or array.shape[1] == 0 or array.shape[2] == 0:
+        msg = f"{name} must have non-zero samples, timesteps, and features, got shape {array.shape}"
+        raise ValueError(msg)
+    if not np.isfinite(array).all():
+        msg = f"{name} must contain only finite values"
+        raise ValueError(msg)
+    return array
+
+
+def _validate_2d_array(values: NDArray[np.float64], name: str) -> NDArray[np.float64]:
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 2:
+        msg = f"{name} must be a 2D array (samples, features), got shape {array.shape}"
+        raise ValueError(msg)
+    if array.shape[0] == 0 or array.shape[1] == 0:
+        msg = f"{name} must have non-zero samples and features, got shape {array.shape}"
+        raise ValueError(msg)
+    if not np.isfinite(array).all():
+        msg = f"{name} must contain only finite values"
+        raise ValueError(msg)
+    return array
+
+
+def _validate_training_arrays(
+    train_x: NDArray[np.float64],
+    train_y: NDArray[np.float64],
+    val_x: NDArray[np.float64] | None,
+    val_y: NDArray[np.float64] | None,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+]:
+    tx = _validate_3d_array(train_x, "train_x")
+    ty = _validate_2d_array(train_y, "train_y")
+    if tx.shape[0] != ty.shape[0]:
+        msg = f"Sample count mismatch between train_x {tx.shape} and train_y {ty.shape}"
+        raise ValueError(msg)
+    if tx.shape[2] != ty.shape[1]:
+        msg = f"Feature mismatch between train_x {tx.shape} and train_y {ty.shape}"
+        raise ValueError(msg)
+    if (val_x is None) != (val_y is None):
+        msg = "val_x and val_y must either both be provided or both be None"
+        raise ValueError(msg)
+
+    if val_x is not None and val_y is not None:
+        vx = _validate_3d_array(val_x, "val_x")
+        vy = _validate_2d_array(val_y, "val_y")
+        if vx.shape[0] != vy.shape[0]:
+            msg = f"Validation sample count mismatch: val_x={vx.shape}, val_y={vy.shape}"
+            raise ValueError(msg)
+        if vx.shape[1] != tx.shape[1]:
+            msg = f"Validation timesteps mismatch: val_x={vx.shape}, train_x={tx.shape}"
+            raise ValueError(msg)
+        if vx.shape[2] != tx.shape[2] or vy.shape[1] != tx.shape[2]:
+            msg = (
+                f"Validation feature mismatch: val_x={vx.shape}, val_y={vy.shape}, "
+                f"expected {tx.shape[2]}"
+            )
+            raise ValueError(msg)
+        return tx, ty, vx, vy
+
+    return tx, ty, None, None
+
+
+def _to_float32_tensor(
+    array: NDArray[np.float64],
+    *,
+    name: str,
+    device: torch.device,
+) -> torch.Tensor:
+    if float(np.max(np.abs(array))) > _FLOAT32_MAX:
+        msg = f"{name} contains values outside finite float32 range"
+        raise ValueError(msg)
+    contig = np.ascontiguousarray(array, dtype=np.float32)
+    return torch.as_tensor(contig, dtype=torch.float32, device=device)
+
+
+@contextmanager
+def _seeded_rng(seed: int, device: torch.device) -> Generator[None]:
+    if device.type == "cpu":
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(seed)
+            yield
+    elif device.type == "cuda":
+        cuda_devices = list(range(torch.cuda.device_count()))
+        with torch.random.fork_rng(devices=cuda_devices, device_type="cuda"):
+            torch.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+            yield
+    else:
+        with torch.random.fork_rng(devices=[device], device_type=device.type):
+            torch.manual_seed(seed)
+            yield
+
+
+def train_forecaster(
+    train_x: NDArray[np.float64],
+    train_y: NDArray[np.float64],
+    *,
+    val_x: NDArray[np.float64] | None = None,
+    val_y: NDArray[np.float64] | None = None,
+    config: TrainingConfig = _DEFAULT_TRAINING_CONFIG,
+) -> TrainingResult:
+    """Train an LSTMForecaster with L1 (MAE) loss, Adam, and early stopping."""
+    tx, ty, vx, vy = _validate_training_arrays(train_x, train_y, val_x, val_y)
+    device = torch.device("cpu" if config.device is None else config.device)
+
+    n_samples, _, n_features = tx.shape
+    x_train_t = _to_float32_tensor(tx, name="train_x", device=device)
+    y_train_t = _to_float32_tensor(ty, name="train_y", device=device)
+    x_val_t = _to_float32_tensor(vx, name="val_x", device=device) if vx is not None else None
+    y_val_t = _to_float32_tensor(vy, name="val_y", device=device) if vy is not None else None
+
+    with _seeded_rng(config.seed, device):
+        model = LSTMForecaster(n_features=n_features, neurons=config.neurons).to(device)
+        criterion = nn.L1Loss()
+        optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
+
+        train_losses: list[float] = []
+        val_losses: list[float] = []
+        best_loss = float("inf")
+        best_state = copy.deepcopy(model.state_dict())
+        stale_epochs = 0
+
+        for _ in range(config.max_epochs):
+            model.train()
+            for start in range(0, n_samples, config.batch_size):
+                end = start + config.batch_size
+                optimizer.zero_grad()
+                preds = model(x_train_t[start:end])
+                loss = criterion(preds, y_train_t[start:end])
+                loss.backward()
+                optimizer.step()
+
+            model.eval()
+            with torch.no_grad():
+                epoch_train_loss = float(criterion(model(x_train_t), y_train_t).item())
+                train_losses.append(epoch_train_loss)
+
+                if x_val_t is not None and y_val_t is not None:
+                    epoch_val_loss = float(criterion(model(x_val_t), y_val_t).item())
+                    val_losses.append(epoch_val_loss)
+                    monitored = epoch_val_loss
+                else:
+                    monitored = epoch_train_loss
+
+            if best_loss - monitored > config.min_delta:
+                best_loss = monitored
+                best_state = copy.deepcopy(model.state_dict())
+                stale_epochs = 0
+            else:
+                stale_epochs += 1
+                if stale_epochs >= config.patience:
+                    break
+
+        model.load_state_dict(best_state)
+        model.eval()
+
+    return TrainingResult(
+        model=model,
+        train_losses=train_losses,
+        val_losses=val_losses,
+        epochs_run=len(train_losses),
+        best_loss=best_loss,
+    )
+
+
+def predict_forecaster(
+    model: LSTMForecaster,
+    test_x: NDArray[np.float64],
+    *,
+    device: str | None = None,
+) -> NDArray[np.float64]:
+    """Run inference on 3D test sequences and return C-contiguous float64 predictions."""
+    _validate_device(device)
+    test_arr = _validate_3d_array(test_x, "test_x")
+    expected_features = model.lstm.input_size
+    if test_arr.shape[2] != expected_features:
+        msg = (
+            f"Feature mismatch: test_x has {test_arr.shape[2]} features, "
+            f"expected {expected_features}"
+        )
+        raise ValueError(msg)
+
+    model_device = next(model.parameters()).device
+    target_device = torch.device(device) if device is not None else model_device
+
+    if target_device == model_device:
+        eval_model = model
+        was_training = model.training
+    else:
+        eval_model = copy.deepcopy(model).to(target_device)
+        was_training = False
+
+    try:
+        eval_model.eval()
+        with torch.no_grad():
+            inputs = _to_float32_tensor(test_arr, name="test_x", device=target_device)
+            preds = eval_model(inputs).detach().cpu().numpy()
+    finally:
+        if eval_model is model:
+            model.train(was_training)
+
+    return np.ascontiguousarray(preds, dtype=np.float64)
+
+
+def compute_rmse(y_true: NDArray[np.float64], y_pred: NDArray[np.float64]) -> float:
+    """Compute root mean squared error between ground truth and predictions."""
+    true_arr = np.asarray(y_true, dtype=np.float64)
+    pred_arr = np.asarray(y_pred, dtype=np.float64)
+
+    if true_arr.shape != pred_arr.shape:
+        msg = f"Shape mismatch between y_true {true_arr.shape} and y_pred {pred_arr.shape}"
+        raise ValueError(msg)
+    if true_arr.ndim not in (1, 2):
+        msg = f"y_true and y_pred must be 1D or 2D arrays, got {true_arr.ndim}D"
+        raise ValueError(msg)
+    if true_arr.size == 0:
+        msg = f"y_true and y_pred must not be empty, got shape {true_arr.shape}"
+        raise ValueError(msg)
+    if not np.isfinite(true_arr).all():
+        msg = "y_true must contain only finite values"
+        raise ValueError(msg)
+    if not np.isfinite(pred_arr).all():
+        msg = "y_pred must contain only finite values"
+        raise ValueError(msg)
+
+    return float(root_mean_squared_error(true_arr, pred_arr))
