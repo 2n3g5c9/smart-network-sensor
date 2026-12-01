@@ -2,7 +2,7 @@
 
 import math
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Final
@@ -24,6 +24,16 @@ _REQUIRED_ALERT_COLUMNS: Final[tuple[str, ...]] = (
 )
 _SUMMARY_COLUMNS: Final[tuple[str, ...]] = ("IPsrc", "Psrc", "IPdst", "Pdst")
 _VALID_FREQUENCIES: Final[tuple[Frequency, ...]] = ("D", "h")
+
+type _MetaAlertRecord = tuple[
+    object,
+    object,
+    frozenset[object],
+    frozenset[object],
+    frozenset[object],
+    frozenset[object],
+    frozenset[object],
+]
 
 
 @dataclass(frozen=True)
@@ -126,10 +136,6 @@ def _is_missing(value: object) -> bool:
     return False
 
 
-def _non_null_frozenset(values: Iterable[object]) -> frozenset[object]:
-    return frozenset(value for value in values if not _is_missing(value))
-
-
 def detect_anomalies(
     actual: pd.DataFrame,
     predicted: pd.DataFrame,
@@ -149,7 +155,7 @@ def detect_anomalies(
     errors = actual.astype(np.float64).subtract(predicted.astype(np.float64))
     min_window = timedelta(hours=1) if freq == "h" else timedelta(days=1)
 
-    timestamps = [pd.Timestamp(ts) for ts in errors.index]
+    timestamps: list[pd.Timestamp] = errors.index.tolist()
     for sid in errors.columns:
         sid_str = str(sid)
         values = errors[sid].to_numpy(dtype=np.float64, na_value=np.nan)
@@ -165,9 +171,9 @@ def detect_anomalies(
         if not math.isfinite(std_val) or std_val == 0.0 or not math.isfinite(threshold):
             continue
 
+        sid_windows: list[AnomalyWindow] = []
         for pos, idx in enumerate(timestamps):
-            existing = anomalies.get(sid_str)
-            if existing and existing[-1].end >= idx:
+            if sid_windows and sid_windows[-1].end >= idx:
                 continue
             if not (float(values[pos]) > threshold):
                 continue
@@ -178,7 +184,10 @@ def detect_anomalies(
                     end_ts = max(end_ts, timestamps[next_pos])
                 else:
                     break
-            anomalies.setdefault(sid_str, []).append(AnomalyWindow(start=idx, end=end_ts))
+            sid_windows.append(AnomalyWindow(start=idx, end=end_ts))
+
+        if sid_windows:
+            anomalies[sid_str] = sid_windows
 
     return anomalies
 
@@ -186,6 +195,52 @@ def detect_anomalies(
 def _empty_meta_alerts() -> pd.DataFrame:
     empty_index = pd.MultiIndex.from_tuples([], names=list(_META_INDEX_COLUMNS))
     return pd.DataFrame(columns=list(META_ALERT_COLUMNS), index=empty_index)
+
+
+def _aggregate_window_slice(subset: pd.DataFrame) -> Iterator[_MetaAlertRecord]:
+    grouped: dict[
+        tuple[object, object],
+        tuple[set[object], set[object], set[object], set[object], set[object]],
+    ] = {}
+
+    for date, desc, prio, ip_src, p_src, ip_dst, p_dst in zip(
+        subset["Date"],
+        subset["Description"],
+        subset["Priority"],
+        subset["IPsrc"],
+        subset["Psrc"],
+        subset["IPdst"],
+        subset["Pdst"],
+        strict=True,
+    ):
+        if _is_missing(desc) or _is_missing(prio):
+            continue
+        key = (desc, prio)
+        buckets = grouped.get(key)
+        if buckets is None:
+            buckets = (set(), set(), set(), set(), set())
+            grouped[key] = buckets
+        if not _is_missing(date):
+            buckets[0].add(date)
+        if not _is_missing(ip_src):
+            buckets[1].add(ip_src)
+        if not _is_missing(p_src):
+            buckets[2].add(p_src)
+        if not _is_missing(ip_dst):
+            buckets[3].add(ip_dst)
+        if not _is_missing(p_dst):
+            buckets[4].add(p_dst)
+
+    for (desc, prio), (dates, ip_srcs, p_srcs, ip_dsts, p_dsts) in grouped.items():
+        yield (
+            desc,
+            prio,
+            frozenset(dates),
+            frozenset(ip_srcs),
+            frozenset(p_srcs),
+            frozenset(ip_dsts),
+            frozenset(p_dsts),
+        )
 
 
 def aggregate_meta_alerts(
@@ -197,53 +252,68 @@ def aggregate_meta_alerts(
     if alerts.empty or not anomalies:
         return _empty_meta_alerts()
 
-    alert_frames: list[pd.DataFrame] = []
+    alerts_req = alerts.loc[:, list(_REQUIRED_ALERT_COLUMNS)]
+    dates = alerts_req["Date"]
+    is_sorted = bool(dates.is_monotonic_increasing)
+
     seen_windows: set[AnomalyWindow] = set()
-    required_cols = list(_REQUIRED_ALERT_COLUMNS)
-    index_cols = list(_META_INDEX_COLUMNS)
+    seen_records: set[_MetaAlertRecord] = set()
+    records: list[_MetaAlertRecord] = []
 
     for windows in anomalies.values():
         for window in windows:
-            if window in seen_windows:
+            if (
+                _is_missing(window.start)
+                or _is_missing(window.end)
+                or window.end <= window.start
+                or window in seen_windows
+            ):
                 continue
             seen_windows.add(window)
 
-            mask = (alerts["Date"] > window.start) & (alerts["Date"] < window.end)
-            subset = alerts.loc[mask]
-            if subset.empty:
-                continue
+            if is_sorted:
+                lo = int(dates.searchsorted(window.start, side="right"))
+                hi = int(dates.searchsorted(window.end, side="left"))
+                if lo >= hi:
+                    continue
+                subset = alerts_req.iloc[lo:hi]
+            else:
+                mask = (dates > window.start) & (dates < window.end)
+                if not bool(mask.any()):
+                    continue
+                subset = alerts_req.loc[mask]
 
-            deduped = subset.loc[:, required_cols].drop_duplicates()
-            if deduped.empty:
-                continue
+            for record in _aggregate_window_slice(subset):
+                if record not in seen_records:
+                    seen_records.add(record)
+                    records.append(record)
 
-            grouped = deduped.groupby(index_cols, sort=False, observed=True)
-            aggregated = pd.DataFrame(
-                {col: grouped[col].agg(_non_null_frozenset) for col in META_ALERT_COLUMNS}
-            )
-            if not aggregated.empty:
-                alert_frames.append(aggregated)
-
-    if not alert_frames:
+    if not records:
         return _empty_meta_alerts()
 
-    combined = pd.concat(alert_frames)
-    return combined.reset_index().drop_duplicates().set_index(index_cols).sort_index()
+    index = pd.MultiIndex.from_tuples(
+        [(record[0], record[1]) for record in records],
+        names=list(_META_INDEX_COLUMNS),
+    )
+    data = {
+        col: [record[idx] for record in records]
+        for idx, col in enumerate(META_ALERT_COLUMNS, start=2)
+    }
+    return pd.DataFrame(data, index=index).sort_index()
 
 
-def _collect_non_null_strings(column: Iterable[object]) -> list[str]:
-    values: list[str] = []
+def _iter_non_null_strings(column: Iterable[object]) -> Iterator[str]:
     for entry in column:
         if isinstance(entry, str | bytes) or not isinstance(entry, Iterable):
             if not _is_missing(entry):
-                values.append(str(entry))
+                yield str(entry)
             continue
-        values.extend(str(item) for item in entry if not _is_missing(item))
-    return values
+        for item in entry:
+            if not _is_missing(item):
+                yield str(item)
 
 
-def _top_k_by_frequency(values: Sequence[str], top_k: int) -> list[str]:
-    counts = Counter(values)
+def _top_k_by_frequency(counts: Counter[str], top_k: int) -> list[str]:
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     return [value for value, _ in ranked[:top_k]]
 
@@ -263,7 +333,7 @@ def summarize_meta_alerts(
         100.0 * (1.0 - meta_alert_count / raw_test_alerts) if raw_test_alerts > 0 else 0.0
     )
 
-    if meta_alerts.empty:
+    if meta_alert_count == 0:
         return AlertSummary(
             raw_test_alerts=raw_test_alerts,
             meta_alert_count=0,
@@ -282,15 +352,18 @@ def summarize_meta_alerts(
         msg = f"meta_alerts is missing required columns: {', '.join(missing)}"
         raise ValueError(msg)
 
-    ip_src_list = _collect_non_null_strings(meta_alerts["IPsrc"])
-    ip_dst_list = _collect_non_null_strings(meta_alerts["IPdst"])
-    p_src_list = _collect_non_null_strings(meta_alerts["Psrc"])
-    p_dst_list = _collect_non_null_strings(meta_alerts["Pdst"])
+    ip_src_counts = Counter(_iter_non_null_strings(meta_alerts["IPsrc"]))
+    ip_dst_counts = Counter(_iter_non_null_strings(meta_alerts["IPdst"]))
 
-    spotted_machines = len(set(ip_src_list) | set(ip_dst_list))
-    spotted_ports = len(set(p_src_list) | set(p_dst_list))
-    most_aggressive = _top_k_by_frequency(ip_src_list, top_k)
-    most_targeted = _top_k_by_frequency(ip_dst_list, top_k)
+    spotted_machines = len(ip_src_counts.keys() | ip_dst_counts.keys())
+    spotted_ports = len(
+        {
+            *_iter_non_null_strings(meta_alerts["Psrc"]),
+            *_iter_non_null_strings(meta_alerts["Pdst"]),
+        }
+    )
+    most_aggressive = _top_k_by_frequency(ip_src_counts, top_k)
+    most_targeted = _top_k_by_frequency(ip_dst_counts, top_k)
 
     return AlertSummary(
         raw_test_alerts=raw_test_alerts,
