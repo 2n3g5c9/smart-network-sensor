@@ -11,7 +11,7 @@ from sklearn.preprocessing import MinMaxScaler
 
 type Frequency = Literal["D", "h"]
 
-_VALID_FREQUENCIES: Final[tuple[str, ...]] = ("D", "h")
+_VALID_FREQUENCIES: Final[tuple[Frequency, ...]] = ("D", "h")
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,13 @@ def _validate_train_ratio(train_ratio: float) -> None:
         raise ValueError(msg)
 
 
+def _validate_sids_sequence(sids: Sequence[str], name: str) -> list[str]:
+    if isinstance(sids, str | bytes):
+        msg = f"{name} must be a sequence of SID strings, not a bare {type(sids).__name__}"
+        raise TypeError(msg)
+    return list(sids)
+
+
 def _compute_split_index(n_rows: int, train_ratio: float, *, subject: str) -> int:
     _validate_train_ratio(train_ratio)
     if n_rows < 2:
@@ -65,9 +72,13 @@ def _compute_split_index(n_rows: int, train_ratio: float, *, subject: str) -> in
     return min(max(split_idx, 1), n_rows - 1)
 
 
-def _group_counts(alerts: pd.DataFrame, freq: Frequency) -> pd.DataFrame:
-    buckets = alerts["Date"].dt.floor(freq)
-    grouped = pd.crosstab(buckets, alerts["SID"]).astype(np.float64)
+def _group_counts(
+    dates: pd.Series,
+    sids: pd.Series,
+    freq: Frequency,
+) -> pd.DataFrame:
+    buckets = dates.dt.floor(freq)
+    grouped = pd.crosstab(buckets, sids).astype(np.float64)
     if grouped.empty:
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
@@ -83,11 +94,12 @@ def aggregate_by_sid(
     _validate_alerts(alerts)
     _validate_positive_int(min_periods, "min_periods")
 
+    normalized_sids = alerts["SID"].astype("string")
     freq: Frequency = "D"
-    grouped = _group_counts(alerts, freq)
+    grouped = _group_counts(alerts["Date"], normalized_sids, freq)
     if len(grouped) < min_periods:
         freq = "h"
-        grouped = _group_counts(alerts, freq)
+        grouped = _group_counts(alerts["Date"], normalized_sids, freq)
     return grouped, freq
 
 
@@ -101,19 +113,17 @@ def select_top_sids(
     _validate_frequency(freq)
     _validate_positive_int(n_sids, "n_sids")
 
-    counts = alerts.loc[alerts["Date"].notna(), "SID"].value_counts()
-    raw_top_sids = counts.head(n_sids).index.tolist()
-    top_sids = [str(sid) for sid in raw_top_sids]
+    normalized_sids = alerts["SID"].astype("string")
+    counts = normalized_sids[alerts["Date"].notna()].value_counts()
+    counts = counts[counts > 0]
+    top_sids = [str(sid) for sid in counts.head(n_sids).index.tolist()]
     if not top_sids:
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
 
-    filtered = alerts[alerts["SID"].isin(raw_top_sids)]
-    grouped = _group_counts(filtered, freq)
-    grouped.columns = pd.Index([str(col) for col in grouped.columns], name=grouped.columns.name)
-    top_df = grouped.reindex(columns=pd.Index(top_sids, name="SID"), fill_value=0.0).astype(
-        np.float64
-    )
+    mask = normalized_sids.isin(top_sids)
+    grouped = _group_counts(alerts.loc[mask, "Date"], normalized_sids[mask], freq)
+    top_df = grouped.reindex(columns=pd.Index(top_sids, name="SID"), fill_value=0.0)
     return top_df, top_sids
 
 
@@ -124,6 +134,9 @@ def scale_series(
     array = np.asarray(values, dtype=np.float64)
     if array.ndim != 2 or array.shape[0] == 0 or array.shape[1] == 0:
         msg = f"values must be a non-empty 2D array, got shape {array.shape}"
+        raise ValueError(msg)
+    if np.isnan(array).all(axis=0).any():
+        msg = "values must not contain all-NaN feature columns"
         raise ValueError(msg)
 
     # Fit on a NumPy array so inverse_transform on ndarray predictions emits no
@@ -144,6 +157,7 @@ def series_to_supervised(
     """Frame a multivariate time series as lagged (X, y) supervised columns."""
     _validate_positive_int(n_in, "n_in")
     _validate_positive_int(n_out, "n_out")
+    sid_list = _validate_sids_sequence(sids, "sids")
 
     array = np.asarray(data, dtype=np.float64)
     if array.ndim not in (1, 2):
@@ -154,8 +168,8 @@ def series_to_supervised(
     if n_vars < 1:
         msg = "data must contain at least 1 feature column"
         raise ValueError(msg)
-    if len(sids) != n_vars:
-        msg = f"Length of sids ({len(sids)}) must match feature count ({n_vars})"
+    if len(sid_list) != n_vars:
+        msg = f"Length of sids ({len(sid_list)}) must match feature count ({n_vars})"
         raise ValueError(msg)
 
     base_frame = pd.DataFrame(array)
@@ -164,12 +178,12 @@ def series_to_supervised(
 
     for lag in range(n_in, 0, -1):
         cols.append(base_frame.shift(lag))
-        names.extend(f"{sid}(t-{lag})" for sid in sids)
+        names.extend(f"{sid}(t-{lag})" for sid in sid_list)
 
     for step in range(n_out):
         cols.append(base_frame.shift(-step))
         suffix = "(t)" if step == 0 else f"(t+{step})"
-        names.extend(f"{sid}{suffix}" for sid in sids)
+        names.extend(f"{sid}{suffix}" for sid in sid_list)
 
     reframed = pd.concat(cols, axis=1)
     reframed.columns = pd.Index(names)
@@ -186,7 +200,7 @@ def prepare_lstm_split(
 ) -> tuple[MinMaxScaler, SupervisedSplit]:
     """Scale, reframe, split, and reshape a top-SID DataFrame for LSTM modeling."""
     _validate_train_ratio(train_ratio)
-    expected_sids = list(top_sids)
+    expected_sids = _validate_sids_sequence(top_sids, "top_sids")
     if not expected_sids:
         msg = "top_sids must not be empty"
         raise ValueError(msg)
@@ -203,6 +217,10 @@ def prepare_lstm_split(
         msg = f"top_df must have a DatetimeIndex, got {type(top_df.index).__name__}"
         raise TypeError(msg)
 
+    if not top_df.index.is_monotonic_increasing or top_df.index.has_duplicates:
+        msg = "top_df index must be strictly increasing without duplicate timestamps"
+        raise ValueError(msg)
+
     if len(top_df) < 3:
         msg = (
             "top_df must contain at least 3 rows to yield at least 1 train and 1 test "
@@ -218,13 +236,19 @@ def prepare_lstm_split(
     train, test = values[:split_idx], values[split_idx:]
     n_features = len(expected_sids)
 
-    train_x = train[:, :-n_features].reshape((train.shape[0], 1, n_features))
-    train_y = train[:, -n_features:]
-    test_x = test[:, :-n_features].reshape((test.shape[0], 1, n_features))
-    test_y = test[:, -n_features:]
+    train_x = np.ascontiguousarray(
+        train[:, :-n_features].reshape((train.shape[0], 1, n_features)),
+        dtype=np.float64,
+    )
+    train_y = np.ascontiguousarray(train[:, -n_features:], dtype=np.float64)
+    test_x = np.ascontiguousarray(
+        test[:, :-n_features].reshape((test.shape[0], 1, n_features)),
+        dtype=np.float64,
+    )
+    test_y = np.ascontiguousarray(test[:, -n_features:], dtype=np.float64)
 
     test_positions = reframed.index[split_idx:].to_numpy(dtype=np.intp)
-    test_index = pd.DatetimeIndex(top_df.index.take(test_positions))
+    test_index = top_df.index.take(test_positions)
     return scaler, SupervisedSplit(
         train_x=train_x,
         train_y=train_y,
