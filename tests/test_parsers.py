@@ -1,6 +1,6 @@
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Protocol
 
 import pandas as pd
 import pytest
@@ -11,6 +11,15 @@ from smart_network_sensor.parsers import (
     parse_threatglass,
     parse_usma_cdx,
 )
+
+
+class _AlertParser(Protocol):
+    def __call__(self, path: Path | str, *, default_year: int = ...) -> pd.DataFrame: ...
+
+
+def _as_pydatetime(value: object) -> datetime:
+    assert isinstance(value, pd.Timestamp)
+    return value.to_pydatetime()
 
 
 def test_parse_sotm34_handles_double_space_days_and_optional_fields(tmp_path: Path) -> None:
@@ -35,16 +44,36 @@ def test_parse_sotm34_handles_double_space_days_and_optional_fields(tmp_path: Pa
     df = parse_sotm34(log, default_year=2005)
 
     assert tuple(df.columns) == ALERT_COLUMNS
+    assert pd.api.types.is_datetime64_any_dtype(df["Date"])
+    assert list(df.index) == [0, 1]
     assert len(df) == 2
-    # Sorted chronologically: Feb 25 comes before Mar 1
-    assert pd.Timestamp(df.iloc[0]["Date"]).to_pydatetime() == datetime(2005, 2, 25, 12, 23, 54)
-    assert pd.isna(df.iloc[0]["Classification"])
-    assert df.iloc[0]["Psrc"] == "1067"
-    assert df.iloc[0]["Pdst"] == "1434"
-    assert pd.Timestamp(df.iloc[1]["Date"]).to_pydatetime() == datetime(2005, 3, 1, 8, 5, 10)
-    assert df.iloc[1]["Classification"] == "Misc activity"
-    assert pd.isna(df.iloc[1]["Psrc"])
-    assert pd.isna(df.iloc[1]["Pdst"])
+
+    # Sorted chronologically: Feb 25 comes before Mar 1; assert all 11 columns
+    first = df.iloc[0]
+    assert _as_pydatetime(first["Date"]) == datetime(2005, 2, 25, 12, 23, 54)
+    assert first["GID"] == "1"
+    assert first["SID"] == "2003"
+    assert first["Rev"] == "8"
+    assert first["Description"] == "MS-SQL Worm"
+    assert pd.isna(first["Classification"])
+    assert first["Priority"] == "2"
+    assert first["IPsrc"] == "61.185.28.41"
+    assert first["Psrc"] == "1067"
+    assert first["IPdst"] == "11.11.79.89"
+    assert first["Pdst"] == "1434"
+
+    second = df.iloc[1]
+    assert _as_pydatetime(second["Date"]) == datetime(2005, 3, 1, 8, 5, 10)
+    assert second["GID"] == "1"
+    assert second["SID"] == "483"
+    assert second["Rev"] == "5"
+    assert second["Description"] == "ICMP PING"
+    assert second["Classification"] == "Misc activity"
+    assert second["Priority"] == "3"
+    assert second["IPsrc"] == "70.81.243.88"
+    assert pd.isna(second["Psrc"])
+    assert second["IPdst"] == "11.11.79.100"
+    assert pd.isna(second["Pdst"])
 
 
 def test_parse_threatglass_handles_leap_day_and_sorts(tmp_path: Path) -> None:
@@ -68,70 +97,263 @@ def test_parse_threatglass_handles_leap_day_and_sorts(tmp_path: Path) -> None:
     df = parse_threatglass(str(log))
 
     assert tuple(df.columns) == ALERT_COLUMNS
+    assert pd.api.types.is_datetime64_any_dtype(df["Date"])
+    assert list(df.index) == [0, 1]
     assert len(df) == 2
-    assert pd.Timestamp(df.iloc[0]["Date"]).to_pydatetime() == datetime(
-        2020, 2, 29, 1, 2, 3, 123456
-    )
-    assert df.iloc[0]["SID"] == "2012811"
-    assert pd.isna(df.iloc[0]["Classification"])
-    assert pd.isna(df.iloc[0]["Psrc"])
-    assert pd.Timestamp(df.iloc[1]["Date"]).to_pydatetime() == datetime(
-        2020, 5, 30, 19, 9, 10, 917356
-    )
-    assert df.iloc[1]["IPdst"] == "255.255.255.255"
+
+    first = df.iloc[0]
+    assert _as_pydatetime(first["Date"]) == datetime(2020, 2, 29, 1, 2, 3, 123456)
+    assert first["GID"] == "1"
+    assert first["SID"] == "2012811"
+    assert first["Rev"] == "2"
+    assert first["Description"] == "ET DNS Query"
+    assert pd.isna(first["Classification"])
+    assert first["Priority"] == "2"
+    assert first["IPsrc"] == "192.168.88.10"
+    assert pd.isna(first["Psrc"])
+    assert first["IPdst"] == "4.2.2.3"
+    assert pd.isna(first["Pdst"])
+
+    second = df.iloc[1]
+    assert _as_pydatetime(second["Date"]) == datetime(2020, 5, 30, 19, 9, 10, 917356)
+    assert second["GID"] == "1"
+    assert second["SID"] == "527"
+    assert second["Rev"] == "8"
+    assert second["Description"] == "BAD-TRAFFIC same SRC/DST"
+    assert second["Classification"] == "Potentially Bad Traffic"
+    assert second["Priority"] == "2"
+    assert second["IPsrc"] == "0.0.0.0"
+    assert second["Psrc"] == "68"
+    assert second["IPdst"] == "255.255.255.255"
+    assert second["Pdst"] == "67"
 
 
 def test_parse_usma_cdx_handles_multiline_crlf_blocks(tmp_path: Path) -> None:
     log = tmp_path / "nsa"
+    # Invalid block placed between two valid blocks so the final valid block
+    # sits at EOF with no trailing blank line (exercising EOF flush).
     log.write_bytes(
         b"[**] [129:4:1] TCP Timestamp is outside of PAWS window [**]\r\n"
         b"[Priority: 3] \r\n"
         b"11/08-09:45:54.394828 7.204.241.161:25 -> 10.1.60.203:50176\r\n"
         b"TCP TTL:64 TOS:0x0 ID:1283 IpLen:20 DgmLen:40 DF\r\n"
         b"\r\n"
+        b"[**] [1:384:5] Bad Date Block [**]\r\n"
+        b"[Priority: 3] \r\n"
+        b"02/30-09:43:09.173299 10.1.60.203 -> 7.204.241.161\r\n"
+        b"\r\n"
         b"[**] [1:384:5] ICMP PING [**]\r\n"
         b"[Classification: Misc activity] [Priority: 3] \r\n"
         b"11/08-09:43:09.173299 10.1.60.203 -> 7.204.241.161\r\n"
         b"ICMP TTL:63\r\n"
-        b"\r\n"
-        b"[**] [1:384:5] Bad Date Block [**]\r\n"
-        b"[Priority: 3] \r\n"
-        b"02/30-09:43:09.173299 10.1.60.203 -> 7.204.241.161\r\n"
     )
 
     df = parse_usma_cdx(log, default_year=2009)
 
     assert tuple(df.columns) == ALERT_COLUMNS
+    assert pd.api.types.is_datetime64_any_dtype(df["Date"])
+    assert list(df.index) == [0, 1]
     assert len(df) == 2
-    assert pd.Timestamp(df.iloc[0]["Date"]).to_pydatetime() == datetime(
-        2009, 11, 8, 9, 43, 9, 173299
-    )
-    assert df.iloc[0]["Classification"] == "Misc activity"
-    assert pd.isna(df.iloc[0]["Psrc"])
-    assert pd.isna(df.iloc[0]["Pdst"])
-    assert pd.Timestamp(df.iloc[1]["Date"]).to_pydatetime() == datetime(
-        2009, 11, 8, 9, 45, 54, 394828
-    )
-    assert df.iloc[1]["SID"] == "4"
-    assert pd.isna(df.iloc[1]["Classification"])
-    assert df.iloc[1]["Pdst"] == "50176"
+
+    first = df.iloc[0]
+    assert _as_pydatetime(first["Date"]) == datetime(2009, 11, 8, 9, 43, 9, 173299)
+    assert first["GID"] == "1"
+    assert first["SID"] == "384"
+    assert first["Rev"] == "5"
+    assert first["Description"] == "ICMP PING"
+    assert first["Classification"] == "Misc activity"
+    assert first["Priority"] == "3"
+    assert first["IPsrc"] == "10.1.60.203"
+    assert pd.isna(first["Psrc"])
+    assert first["IPdst"] == "7.204.241.161"
+    assert pd.isna(first["Pdst"])
+
+    second = df.iloc[1]
+    assert _as_pydatetime(second["Date"]) == datetime(2009, 11, 8, 9, 45, 54, 394828)
+    assert second["GID"] == "129"
+    assert second["SID"] == "4"
+    assert second["Rev"] == "1"
+    assert second["Description"] == "TCP Timestamp is outside of PAWS window"
+    assert pd.isna(second["Classification"])
+    assert second["Priority"] == "3"
+    assert second["IPsrc"] == "7.204.241.161"
+    assert second["Psrc"] == "25"
+    assert second["IPdst"] == "10.1.60.203"
+    assert second["Pdst"] == "50176"
 
 
 @pytest.mark.parametrize("parser", [parse_sotm34, parse_threatglass, parse_usma_cdx])
 def test_parsers_raise_on_missing_file(
     tmp_path: Path,
-    parser: Callable[[Path], pd.DataFrame],
+    parser: _AlertParser,
 ) -> None:
     with pytest.raises(FileNotFoundError):
         parser(tmp_path / "does_not_exist")
 
 
 @pytest.mark.parametrize("parser", [parse_sotm34, parse_threatglass, parse_usma_cdx])
+def test_parsers_raise_on_empty_zero_byte_file(
+    tmp_path: Path,
+    parser: _AlertParser,
+) -> None:
+    empty = tmp_path / "zero.log"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="No valid Snort alerts"):
+        parser(empty)
+
+
+@pytest.mark.parametrize("parser", [parse_sotm34, parse_threatglass, parse_usma_cdx])
 def test_parsers_raise_when_no_alerts_match(
     tmp_path: Path,
-    parser: Callable[[Path], pd.DataFrame],
+    parser: _AlertParser,
 ) -> None:
     empty = tmp_path / "empty.log"
     empty.write_text("not a snort alert\n\nstill nothing\n", encoding="utf-8")
     with pytest.raises(ValueError, match="No valid Snort alerts"):
         parser(empty)
+
+
+@pytest.mark.parametrize("parser", [parse_sotm34, parse_threatglass, parse_usma_cdx])
+@pytest.mark.parametrize("invalid_year", [0, -1, 10000])
+def test_parsers_raise_on_invalid_default_year(
+    tmp_path: Path,
+    parser: _AlertParser,
+    invalid_year: int,
+) -> None:
+    log = tmp_path / "any.log"
+    log.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="default_year"):
+        parser(log, default_year=invalid_year)
+
+
+def test_parsers_accept_sub_1000_default_year(tmp_path: Path) -> None:
+    sotm = tmp_path / "sotm"
+    sotm.write_text(
+        "Feb 25 12:23:54 bastion snort: [1:2003:8] MS-SQL Worm "
+        "[Priority: 2]: {UDP} 61.185.28.41:1067 -> 11.11.79.89:1434\n",
+        encoding="utf-8",
+    )
+    tg = tmp_path / "tg"
+    tg.write_text(
+        "05/30-19:09:10.917356  [**] [1:527:8] BAD-TRAFFIC [**] "
+        "[Priority: 2] {UDP} 0.0.0.0:68 -> 255.255.255.255:67\n",
+        encoding="utf-8",
+    )
+    usma = tmp_path / "usma"
+    usma.write_text(
+        "[**] [1:384:5] ICMP PING [**]\n"
+        "[Priority: 3]\n"
+        "11/08-09:43:09.173299 10.1.60.203 -> 7.204.241.161\n",
+        encoding="utf-8",
+    )
+
+    assert _as_pydatetime(parse_sotm34(sotm, default_year=500).iloc[0]["Date"]).year == 500
+    assert _as_pydatetime(parse_threatglass(tg, default_year=500).iloc[0]["Date"]).year == 500
+    assert _as_pydatetime(parse_usma_cdx(usma, default_year=500).iloc[0]["Date"]).year == 500
+
+
+def test_parsers_reject_malformed_ip_and_trailing_port_garbage(tmp_path: Path) -> None:
+    sotm = tmp_path / "sotm_malformed"
+    sotm.write_text(
+        "\n".join(
+            [
+                "Feb 25 12:23:54 bastion snort: [1:2003:8] Bad Src IP "
+                "[Priority: 2]: {UDP} 999.192.168.1.1:1067 -> 11.11.79.89:1434",
+                "Feb 25 12:23:55 bastion snort: [1:2003:8] Trailing Port Junk "
+                "[Priority: 2]: {UDP} 61.185.28.41:1067 -> 11.11.79.89:1434junk",
+                "Feb 25 12:23:56 bastion snort: [1:2003:8] Extra Dst Octet "
+                "[Priority: 2]: {ICMP} 61.185.28.41 -> 11.11.79.89.99",
+                "Feb 25 12:23:57 bastion snort: [1:100:1] Valid Alert "
+                "[Priority: 2]: {UDP} 61.185.28.41:1067 -> 11.11.79.89:1434",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tg = tmp_path / "tg_malformed"
+    tg.write_text(
+        "\n".join(
+            [
+                "05/30-19:09:10.917356  [**] [1:527:8] Bad Src IP [**] "
+                "[Priority: 2] {UDP} 999.192.168.1.1:68 -> 255.255.255.255:67",
+                "05/30-19:09:11.917356  [**] [1:527:8] Trailing Port Junk [**] "
+                "[Priority: 2] {UDP} 0.0.0.0:68 -> 255.255.255.255:67junk",
+                "05/30-19:09:12.917356  [**] [1:100:1] Valid Alert [**] "
+                "[Priority: 2] {UDP} 0.0.0.0:68 -> 255.255.255.255:67",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    usma = tmp_path / "usma_malformed"
+    usma.write_text(
+        "[**] [1:527:8] Trailing Port Junk [**]\n"
+        "[Priority: 3]\n"
+        "11/08-09:45:54.394828 7.204.241.161:25 -> 10.1.60.203:50176junk\n"
+        "TCP TTL:64\n"
+        "\n"
+        "[**] [1:527:8] Extra Dst Octet [**]\n"
+        "[Priority: 3]\n"
+        "11/08-09:45:55.394828 7.204.241.161 -> 10.1.60.203.99\n"
+        "ICMP TTL:64\n"
+        "\n"
+        "[**] [1:100:1] Valid Alert [**]\n"
+        "[Priority: 3]\n"
+        "11/08-09:45:56.394828 7.204.241.161:25 -> 10.1.60.203:50176\n"
+        "TCP TTL:64\n",
+        encoding="utf-8",
+    )
+
+    assert list(parse_sotm34(sotm)["SID"]) == ["100"]
+    assert list(parse_threatglass(tg)["SID"]) == ["100"]
+    assert list(parse_usma_cdx(usma)["SID"]) == ["100"]
+
+
+def test_parsers_preserve_input_order_for_identical_timestamps(tmp_path: Path) -> None:
+    sotm = tmp_path / "sotm_ties"
+    sotm.write_text(
+        "\n".join(
+            [
+                "Feb 25 12:23:54 bastion snort: [1:300:1] First "
+                "[Priority: 2]: {UDP} 1.1.1.1:10 -> 2.2.2.2:20",
+                "Feb 25 12:23:54 bastion snort: [1:100:1] Second "
+                "[Priority: 2]: {UDP} 1.1.1.1:10 -> 2.2.2.2:20",
+                "Feb 25 12:23:54 bastion snort: [1:200:1] Third "
+                "[Priority: 2]: {UDP} 1.1.1.1:10 -> 2.2.2.2:20",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tg = tmp_path / "tg_ties"
+    tg.write_text(
+        "\n".join(
+            [
+                "05/30-19:09:10.917356  [**] [1:300:1] First [**] "
+                "[Priority: 2] {UDP} 1.1.1.1:10 -> 2.2.2.2:20",
+                "05/30-19:09:10.917356  [**] [1:100:1] Second [**] "
+                "[Priority: 2] {UDP} 1.1.1.1:10 -> 2.2.2.2:20",
+                "05/30-19:09:10.917356  [**] [1:200:1] Third [**] "
+                "[Priority: 2] {UDP} 1.1.1.1:10 -> 2.2.2.2:20",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    usma = tmp_path / "usma_ties"
+    usma.write_text(
+        "[**] [1:300:1] First [**]\n"
+        "[Priority: 3]\n"
+        "11/08-09:45:54.394828 1.1.1.1:10 -> 2.2.2.2:20\n\n"
+        "[**] [1:100:1] Second [**]\n"
+        "[Priority: 3]\n"
+        "11/08-09:45:54.394828 1.1.1.1:10 -> 2.2.2.2:20\n\n"
+        "[**] [1:200:1] Third [**]\n"
+        "[Priority: 3]\n"
+        "11/08-09:45:54.394828 1.1.1.1:10 -> 2.2.2.2:20\n",
+        encoding="utf-8",
+    )
+
+    assert list(parse_sotm34(sotm)["SID"]) == ["300", "100", "200"]
+    assert list(parse_threatglass(tg)["SID"]) == ["300", "100", "200"]
+    assert list(parse_usma_cdx(usma)["SID"]) == ["300", "100", "200"]
