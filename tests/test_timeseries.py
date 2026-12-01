@@ -1,0 +1,373 @@
+from datetime import datetime, timedelta
+from typing import Any, cast
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from smart_network_sensor.timeseries import (
+    Frequency,
+    SupervisedSplit,
+    aggregate_by_sid,
+    prepare_lstm_split,
+    scale_series,
+    select_top_sids,
+    series_to_supervised,
+)
+
+
+def _make_alerts(
+    n_hours: int = 12,
+    start: datetime = datetime(2020, 1, 1),
+) -> pd.DataFrame:
+    rows: list[dict[str, datetime | str]] = []
+    for hour in range(n_hours):
+        ts = start + timedelta(hours=hour)
+        # SID "200" occurs 3x per hour, SID "100" occurs 2x, SID "300" occurs 1x
+        # Frequency order ["200", "100", "300"] differs from lexicographical order.
+        for sid, count in (("200", 3), ("100", 2), ("300", 1)):
+            rows.extend({"Date": ts, "SID": sid} for _ in range(count))
+    return pd.DataFrame(rows)
+
+
+def test_aggregate_by_sid_falls_back_to_hourly_when_below_min_periods() -> None:
+    alerts = _make_alerts(n_hours=48)
+    grouped, freq = aggregate_by_sid(alerts, min_periods=100)
+
+    assert freq == "h"
+    assert isinstance(grouped.index, pd.DatetimeIndex)
+    assert len(grouped) == 48
+    assert grouped["200"].iloc[0] == 3.0
+    assert grouped["100"].iloc[0] == 2.0
+    assert grouped["300"].iloc[0] == 1.0
+    assert all(dtype == np.float64 for dtype in grouped.dtypes)
+
+
+@pytest.mark.parametrize("n_days", [100, 120])
+def test_aggregate_by_sid_keeps_daily_when_meeting_min_periods(n_days: int) -> None:
+    start = datetime(2020, 1, 1)
+    alerts = pd.DataFrame(
+        [{"Date": start + timedelta(days=day), "SID": "100"} for day in range(n_days)]
+    )
+    grouped, freq = aggregate_by_sid(alerts, min_periods=100)
+
+    assert freq == "D"
+    assert isinstance(grouped.index, pd.DatetimeIndex)
+    assert len(grouped) == n_days
+    assert float(grouped["100"].sum()) == float(n_days)
+
+
+def test_aggregate_by_sid_fills_missing_sid_counts_with_zero() -> None:
+    start = datetime(2020, 1, 1)
+    alerts = pd.DataFrame(
+        [
+            {"Date": start, "SID": "200"},
+            {"Date": start + timedelta(hours=1), "SID": "100"},
+        ]
+    )
+    grouped, freq = aggregate_by_sid(alerts, min_periods=10)
+
+    assert freq == "h"
+    assert grouped.loc[pd.Timestamp(start), "200"] == 1.0
+    assert grouped.loc[pd.Timestamp(start), "100"] == 0.0
+    assert grouped.loc[pd.Timestamp(start + timedelta(hours=1)), "200"] == 0.0
+    assert grouped.loc[pd.Timestamp(start + timedelta(hours=1)), "100"] == 1.0
+
+
+@pytest.mark.parametrize("invalid_min_periods", [0, -1, -100, False, True])
+def test_aggregate_by_sid_validates_min_periods(invalid_min_periods: int) -> None:
+    alerts = _make_alerts(n_hours=4)
+    with pytest.raises(ValueError, match="min_periods"):
+        aggregate_by_sid(alerts, min_periods=invalid_min_periods)
+
+
+@pytest.mark.parametrize(
+    "empty_alerts",
+    [
+        pd.DataFrame(),
+        pd.DataFrame({"Date": pd.Series(dtype="datetime64[ns]"), "SID": pd.Series(dtype="str")}),
+    ],
+)
+def test_aggregate_by_sid_rejects_empty_alerts(empty_alerts: pd.DataFrame) -> None:
+    with pytest.raises(ValueError, match="empty"):
+        aggregate_by_sid(empty_alerts)
+
+
+def test_aggregate_by_sid_rejects_missing_required_columns() -> None:
+    alerts = pd.DataFrame({"Date": [datetime(2020, 1, 1)]})
+    with pytest.raises(ValueError, match="SID"):
+        aggregate_by_sid(alerts)
+
+
+def test_aggregate_and_select_reject_non_datetime_and_all_null_rows() -> None:
+    bad_date = pd.DataFrame({"Date": ["2020-01-01"], "SID": ["100"]})
+    with pytest.raises(ValueError, match="datetime"):
+        aggregate_by_sid(bad_date)
+    with pytest.raises(ValueError, match="datetime"):
+        select_top_sids(bad_date, freq="h", n_sids=1)
+
+    all_nat = pd.DataFrame({"Date": pd.Series([pd.NaT], dtype="datetime64[ns]"), "SID": ["100"]})
+    with pytest.raises(ValueError, match="valid Date/SID"):
+        aggregate_by_sid(all_nat)
+    with pytest.raises(ValueError, match="valid Date/SID"):
+        select_top_sids(all_nat, freq="h", n_sids=1)
+
+    all_null_sid = pd.DataFrame(
+        {"Date": [datetime(2020, 1, 1)], "SID": pd.Series([None], dtype="str")}
+    )
+    with pytest.raises(ValueError, match="valid Date/SID"):
+        aggregate_by_sid(all_null_sid)
+    with pytest.raises(ValueError, match="valid Date/SID"):
+        select_top_sids(all_null_sid, freq="h", n_sids=1)
+
+
+def test_select_top_sids_aligns_columns_and_clamps_n_sids() -> None:
+    alerts = _make_alerts(n_hours=10)
+    top_df, top_sids = select_top_sids(alerts, freq="h", n_sids=2)
+
+    assert top_sids == ["200", "100"]
+    assert list(top_df.columns) == ["200", "100"]
+    assert isinstance(top_df.index, pd.DatetimeIndex)
+    assert float(top_df["200"].sum()) == 30.0
+    assert float(top_df["100"].sum()) == 20.0
+
+    # Clamping when requested n_sids exceeds available unique SIDs
+    all_df, all_sids = select_top_sids(alerts, freq="h", n_sids=50)
+    assert all_sids == ["200", "100", "300"]
+    assert list(all_df.columns) == ["200", "100", "300"]
+
+
+def test_select_top_sids_supports_daily_frequency() -> None:
+    alerts = _make_alerts(n_hours=48)
+    top_df, top_sids = select_top_sids(alerts, freq="D", n_sids=2)
+
+    assert top_sids == ["200", "100"]
+    assert list(top_df.columns) == ["200", "100"]
+    assert len(top_df) == 2
+    assert float(top_df["200"].iloc[0]) == 72.0
+    assert float(top_df["100"].iloc[0]) == 48.0
+
+
+@pytest.mark.parametrize("invalid_n_sids", [0, -1, -10, False, True])
+def test_select_top_sids_validates_n_sids(invalid_n_sids: int) -> None:
+    alerts = _make_alerts(n_hours=4)
+    with pytest.raises(ValueError, match="n_sids"):
+        select_top_sids(alerts, freq="h", n_sids=invalid_n_sids)
+
+
+def test_select_top_sids_validates_alerts_and_freq() -> None:
+    with pytest.raises(ValueError, match="empty"):
+        select_top_sids(pd.DataFrame(), freq="h", n_sids=2)
+
+    alerts = _make_alerts(n_hours=4)
+    bad_freq = cast(Frequency, cast(Any, "H"))
+    with pytest.raises(ValueError, match="freq"):
+        select_top_sids(alerts, freq=bad_freq, n_sids=2)
+
+
+def test_scale_series_round_trip_for_ndarray_and_dataframe() -> None:
+    raw_array = np.array([[0.0, 10.0], [5.0, 20.0], [10.0, 30.0]], dtype=np.float64)
+    scaler_arr, scaled_arr = scale_series(raw_array)
+
+    assert scaled_arr.dtype == np.float64
+    assert scaled_arr.min() == pytest.approx(0.0)
+    assert scaled_arr.max() == pytest.approx(1.0)
+    np.testing.assert_allclose(scaler_arr.inverse_transform(scaled_arr), raw_array)
+
+    raw_df = pd.DataFrame(raw_array, columns=pd.Index(["sidA", "sidB"]))
+    scaler_df, scaled_df = scale_series(raw_df)
+
+    assert scaled_df.dtype == np.float64
+    assert not hasattr(scaler_df, "feature_names_in_")
+    np.testing.assert_allclose(scaled_df, scaled_arr)
+    # Must round-trip plain ndarray without scikit-learn feature-name warnings
+    np.testing.assert_allclose(scaler_df.inverse_transform(scaled_df), raw_array)
+
+
+def test_scale_series_handles_constant_column_and_rejects_invalid_shape() -> None:
+    constant = np.array([[3.0, 0.0], [3.0, 5.0], [3.0, 10.0]], dtype=np.float64)
+    scaler, scaled = scale_series(constant)
+
+    np.testing.assert_allclose(scaled[:, 0], np.zeros(3))
+    np.testing.assert_allclose(scaler.inverse_transform(scaled), constant)
+
+    with pytest.raises(ValueError, match="2D"):
+        scale_series(np.array([1.0, 2.0, 3.0], dtype=np.float64))
+    with pytest.raises(ValueError, match="2D"):
+        scale_series(pd.DataFrame())
+
+
+def test_series_to_supervised_exact_column_names_and_lags() -> None:
+    data = np.array([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]], dtype=np.float64)
+    reframed = series_to_supervised(data, ["sidA", "sidB"], n_in=1, n_out=1)
+
+    assert list(reframed.columns) == ["sidA(t-1)", "sidB(t-1)", "sidA(t)", "sidB(t)"]
+    assert len(reframed) == 2
+    assert reframed.iloc[0]["sidA(t-1)"] == 1.0
+    assert reframed.iloc[0]["sidB(t-1)"] == 10.0
+    assert reframed.iloc[0]["sidA(t)"] == 2.0
+    assert reframed.iloc[0]["sidB(t)"] == 20.0
+    assert reframed.iloc[1]["sidA(t-1)"] == 2.0
+    assert reframed.iloc[1]["sidB(t-1)"] == 20.0
+    assert reframed.iloc[1]["sidA(t)"] == 3.0
+    assert reframed.iloc[1]["sidB(t)"] == 30.0
+
+
+def test_series_to_supervised_multistep_and_dropnan_false() -> None:
+    data = np.array([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0], [4.0, 40.0]], dtype=np.float64)
+    reframed = series_to_supervised(data, ["sidA", "sidB"], n_in=2, n_out=2, dropnan=True)
+
+    assert list(reframed.columns) == [
+        "sidA(t-2)",
+        "sidB(t-2)",
+        "sidA(t-1)",
+        "sidB(t-1)",
+        "sidA(t)",
+        "sidB(t)",
+        "sidA(t+1)",
+        "sidB(t+1)",
+    ]
+    assert len(reframed) == 1
+    assert list(reframed.iloc[0]) == [1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0]
+
+    with_nans = series_to_supervised(data, ["sidA", "sidB"], n_in=2, n_out=2, dropnan=False)
+    assert len(with_nans) == 4
+    assert pd.isna(with_nans.iloc[0]["sidA(t-2)"])
+    assert pd.isna(with_nans.iloc[3]["sidA(t+1)"])
+    assert with_nans.iloc[0]["sidA(t)"] == 1.0
+
+
+def test_series_to_supervised_supports_1d_input_and_validates_args() -> None:
+    data_1d = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    reframed = series_to_supervised(data_1d, ["sidA"], n_in=1, n_out=1)
+    assert list(reframed.columns) == ["sidA(t-1)", "sidA(t)"]
+    assert len(reframed) == 2
+
+    data_2d = np.array([[1.0, 10.0], [2.0, 20.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="sids"):
+        series_to_supervised(data_2d, ["only_one"])
+    with pytest.raises(ValueError, match="n_in"):
+        series_to_supervised(data_2d, ["a", "b"], n_in=0)
+    with pytest.raises(ValueError, match="n_in"):
+        series_to_supervised(data_2d, ["a", "b"], n_in=True)
+    with pytest.raises(ValueError, match="n_out"):
+        series_to_supervised(data_2d, ["a", "b"], n_out=0)
+    with pytest.raises(ValueError, match="n_out"):
+        series_to_supervised(data_2d, ["a", "b"], n_out=False)
+    with pytest.raises(ValueError, match="1D or 2D"):
+        series_to_supervised(np.zeros((2, 2, 2), dtype=np.float64), ["a", "b"])
+
+
+def test_prepare_lstm_split_shapes_values_and_index_alignment() -> None:
+    index = pd.date_range("2020-01-01", periods=20, freq="h")
+    top_sids = ["200", "100"]
+    top_df = pd.DataFrame(
+        {
+            "200": np.arange(20, dtype=np.float64),
+            "100": np.arange(100, 120, dtype=np.float64),
+        },
+        index=index,
+    )
+
+    scaler, split = prepare_lstm_split(top_df, top_sids, train_ratio=0.5)
+
+    assert isinstance(split, SupervisedSplit)
+    assert split.train_x.ndim == 3
+    assert split.test_x.ndim == 3
+    assert split.train_x.shape == (10, 1, 2)
+    assert split.train_y.shape == (10, 2)
+    assert split.test_x.shape == (9, 1, 2)
+    assert split.test_y.shape == (9, 2)
+    assert isinstance(split.test_index, pd.DatetimeIndex)
+    assert len(split.test_index) == split.test_x.shape[0]
+    assert split.test_index.equals(top_df.index[-len(split.test_index) :])
+
+    # Verify inverse-transformed test_y matches top_df at test_index without warnings
+    inv_test_y = scaler.inverse_transform(split.test_y)
+    np.testing.assert_allclose(inv_test_y, top_df.loc[split.test_index].to_numpy(dtype=np.float64))
+
+    # Verify inverse-transformed test_x matches immediately preceding timestep
+    inv_test_x = scaler.inverse_transform(split.test_x[:, 0, :])
+    expected_prev = top_df.iloc[-len(split.test_index) - 1 : -1].to_numpy(dtype=np.float64)
+    np.testing.assert_allclose(inv_test_x, expected_prev)
+
+
+def test_prepare_lstm_split_supports_single_sid_and_minimum_rows() -> None:
+    index = pd.date_range("2020-01-01", periods=3, freq="h")
+    top_df = pd.DataFrame({"200": [1.0, 2.0, 4.0]}, index=index)
+
+    scaler, split = prepare_lstm_split(top_df, ["200"], train_ratio=0.5)
+
+    assert split.train_x.shape == (1, 1, 1)
+    assert split.train_y.shape == (1, 1)
+    assert split.test_x.shape == (1, 1, 1)
+    assert split.test_y.shape == (1, 1)
+    assert split.test_index.equals(index[-1:])
+    np.testing.assert_allclose(scaler.inverse_transform(split.test_x[:, 0, :]), [[2.0]])
+    np.testing.assert_allclose(scaler.inverse_transform(split.test_y), [[4.0]])
+
+
+@pytest.mark.parametrize("n_rows", [0, 1, 2])
+def test_prepare_lstm_split_rejects_too_few_rows(n_rows: int) -> None:
+    index = pd.date_range("2020-01-01", periods=n_rows, freq="h")
+    top_df = pd.DataFrame(
+        {"200": np.arange(n_rows, dtype=np.float64), "100": np.arange(n_rows, dtype=np.float64)},
+        index=index,
+    )
+    with pytest.raises(ValueError, match="at least"):
+        prepare_lstm_split(top_df, ["200", "100"])
+
+
+def test_prepare_lstm_split_rejects_nan_resulting_in_too_few_samples() -> None:
+    index = pd.date_range("2020-01-01", periods=4, freq="h")
+    top_df = pd.DataFrame({"200": [1.0, np.nan, 3.0, 4.0]}, index=index)
+    with pytest.raises(ValueError, match="at least 2"):
+        prepare_lstm_split(top_df, ["200"])
+
+
+@pytest.mark.parametrize(
+    ("columns", "top_sids"),
+    [
+        (["100", "200"], ["200", "100"]),
+        (["200", "100"], ["200"]),
+        (["200"], ["200", "100"]),
+        (["200", "999"], ["200", "100"]),
+    ],
+)
+def test_prepare_lstm_split_rejects_column_sid_mismatch(
+    columns: list[str],
+    top_sids: list[str],
+) -> None:
+    index = pd.date_range("2020-01-01", periods=6, freq="h")
+    top_df = pd.DataFrame(
+        {col: np.arange(6, dtype=np.float64) for col in columns},
+        index=index,
+    )
+    with pytest.raises(ValueError, match="top_sids"):
+        prepare_lstm_split(top_df, top_sids)
+
+
+def test_prepare_lstm_split_rejects_empty_sids_and_bad_train_ratio() -> None:
+    index = pd.date_range("2020-01-01", periods=6, freq="h")
+    with pytest.raises(ValueError, match="top_sids"):
+        prepare_lstm_split(pd.DataFrame(index=index), [])
+
+    top_df = pd.DataFrame({"200": np.arange(6, dtype=np.float64)}, index=index)
+    with pytest.raises(ValueError, match="train_ratio"):
+        prepare_lstm_split(top_df, ["200"], train_ratio=1.0)
+
+
+def test_prepare_lstm_split_rejects_non_datetime_index() -> None:
+    top_df = pd.DataFrame({"200": np.arange(6, dtype=np.float64)})
+    with pytest.raises(TypeError, match="DatetimeIndex"):
+        prepare_lstm_split(top_df, ["200"])
+
+
+def test_prepare_lstm_split_keeps_test_index_aligned_when_trailing_nan_dropped() -> None:
+    index = pd.date_range("2020-01-01", periods=6, freq="h")
+    top_df = pd.DataFrame({"200": [1.0, 2.0, 3.0, 4.0, 5.0, np.nan]}, index=index)
+
+    scaler, split = prepare_lstm_split(top_df, ["200"], train_ratio=0.5)
+
+    assert split.test_index.equals(index[4:5])
+    np.testing.assert_allclose(scaler.inverse_transform(split.test_y), [[5.0]])
