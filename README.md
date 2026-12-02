@@ -38,53 +38,61 @@ Install **[uv](https://docs.astral.sh/uv/)**, which automatically provisions **P
 
 ### Installation
 
-Clone the repository and sync dependencies:
+Clone the repository, sync dependencies, and install the `prek` Git hooks:
 
 ```bash
 git clone https://github.com/2n3g5c9/smart-network-sensor && cd smart-network-sensor
-uv sync
+just setup
+# or without just:
+uv sync --locked && uv run prek install
 ```
 
 ### How to use
 
-Launch **JupyterLab** (or classic **Jupyter Notebook**):
+Launch **JupyterLab** (preconfigured via [`.jupyter/`](./.jupyter) with the **Catppuccin Latte** theme, **`ty` & `ruff` LSP**, format-on-save, cell execution timings, live CPU/RAM usage, and interactive Matplotlib widgets) or **Jupyter Notebook**:
 
 ```bash
-uv run jupyter lab
-# or: uv run jupyter notebook
+just lab
+# or without just:
+JUPYTER_CONFIG_PATH=.jupyter uv run jupyter lab
+# classic notebook: just notebook
 ```
 
 Open any notebook under `notebooks/`:
-- `notebooks/SotM34.ipynb`
-- `notebooks/Threatglass.ipynb`
-- `notebooks/USMA_CDX_Network.ipynb`
+- [notebooks/SotM34.ipynb](./notebooks/SotM34.ipynb) ([Jupytext `.py`](./notebooks/SotM34.py))
+- [notebooks/Threatglass.ipynb](./notebooks/Threatglass.ipynb) ([Jupytext `.py`](./notebooks/Threatglass.py))
+- [notebooks/USMA_CDX_Network.ipynb](./notebooks/USMA_CDX_Network.ipynb) ([Jupytext `.py`](./notebooks/USMA_CDX_Network.py))
 
 ## 🔧 Development
 
 Shared parsing, time-series preparation, PyTorch LSTM forecasting, anomaly detection, meta-alert aggregation, and plotting live in the typed `src/smart_network_sensor/` package (built with `uv_build`).
 
-Notebooks are paired with lightweight `py:percent` scripts via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` ↔ `notebooks/*.ipynb`) to keep diffs clean and minimize review/LLM token usage while preserving rendered `.ipynb` outputs for GitHub. Edit the `.py` files directly and sync them into `.ipynb` with `jupytext --sync`.
+Notebooks are paired with lightweight `py:percent` scripts via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` ↔ `notebooks/*.ipynb`) to keep diffs clean and minimize review/LLM token usage while preserving rendered `.ipynb` outputs for GitHub (`.gitattributes` marks `.ipynb` as generated so PR diffs highlight the compact `.py` files). Edit the `.py` files directly or edit in JupyterLab, and sync pairs with `just sync`.
 
-### Git hooks (`prek`)
+### Git hooks (`prek`) & supply-chain security
 
-Install the `pre-commit` and `pre-push` hooks with **[prek](https://prek.j178.dev/)**:
-
-```bash
-uv run prek install
-```
-
-On commit, `prek` runs built-in hygiene/security checks (large-file guard, JSON/TOML/YAML syntax, private-key detection, LF line endings, conflict markers), verifies `uv.lock`, syncs and formats paired Jupytext notebooks (`notebooks/*.py` ↔ `notebooks/*.ipynb`, preserving `.ipynb` outputs), lints/formats with **Ruff**, type-checks with **ty**, and runs the notebook sync & output hygiene gate. On push, `prek` runs the full `pytest -W error` suite.
+On commit, **[prek](https://prek.j178.dev/)** runs built-in hygiene/security checks (split large-file limits of 500 KiB for code and 5 MiB for notebooks, JSON/TOML/YAML syntax, private-key detection, LF line endings, conflict markers), verifies `uv.lock`, syncs and formats paired Jupytext notebooks (`notebooks/*.py` ↔ `notebooks/*.ipynb`, preserving `.ipynb` outputs), lints/formats with **Ruff**, type-checks with **ty**, and runs the notebook sync & output hygiene gate. On push, `prek` runs `pytest -W error` and `uv audit` for known dependency vulnerabilities. Dependencies also use a 7-day release cooldown (`[tool.uv] exclude-newer = "7 days"`) alongside weekly grouped Dependabot updates.
 
 ### Common commands
 
+A [`justfile`](./justfile) provides shortcuts for all workflows (`just` lists every recipe):
+
 ```bash
-uv run ruff check                          # Lint src/, tests/, and notebooks/*.py
-uv run ruff format --check                 # Verify formatting
-uv run ty check                            # Static type checking (Astral ty)
-uv run pytest -W error                     # Unit, synthetic pipeline, and Jupytext sync tests
-uv run jupytext --sync notebooks/*.py      # Sync paired .py and .ipynb notebooks
-uv run jupyter execute --inplace notebooks/*.ipynb  # Re-execute notebooks headlessly
-uv run prek run --all-files                # Run all pre-commit gates
+# Common just recipes
+just setup       # Sync locked environment and install prek hooks
+just lab         # Launch JupyterLab with .jupyter/ LSP & theme config
+just sync        # Sync paired .py / .ipynb notebooks and format with Ruff
+just execute-all # Re-execute all notebooks headlessly and re-sync pairs
+just check       # Run sync-check, ruff lint/format, ty, pytest -W error, and uv audit
+just hooks       # Run all prek hooks across tracked files
+
+# Equivalent direct commands
+uv run ruff check
+uv run ruff format --check
+uv run ty check
+uv run pytest -W error
+uv audit --locked --preview-features audit-command
+uv run prek run --all-files
 ```
 
 ## 🪄 Tech/frameworks used
