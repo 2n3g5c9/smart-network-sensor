@@ -10,12 +10,18 @@ from torch import nn
 from smart_network_sensor import model as model_module
 from smart_network_sensor.model import (
     LSTMForecaster,
+    QuantileForecast,
+    QuantileForecaster,
+    QuantileTrainingConfig,
     TrainingConfig,
     TrainingResult,
     compute_rmse,
     predict_forecaster,
+    predict_quantile_forecaster,
     train_forecaster,
+    train_quantile_forecaster,
 )
+from smart_network_sensor.timeseries import ArcsinhScaler
 
 
 def _synthetic_sequence(
@@ -562,3 +568,105 @@ def test_compute_rmse_validates_shapes_emptiness_and_finiteness() -> None:
         compute_rmse(np.array([[np.nan, 2.0]]), np.array([[1.0, 2.0]]))
     with pytest.raises(ValueError, match="finite"):
         compute_rmse(np.array([[1.0, 2.0]]), np.array([[1.0, np.inf]]))
+
+
+def test_quantile_forecaster_channel_independence_non_crossing_and_validation() -> None:
+    qf = QuantileForecaster(seq_len=8, quantiles=(0.5, 0.9, 0.99))
+    # Shared across any number of variates with minimal parameters (8 * 3 + 3 = 27)
+    assert sum(p.numel() for p in qf.parameters()) == 27
+
+    qf.eval()
+    # Works on 3 features or 50 features without retraining
+    out_3 = qf(torch.randn((4, 8, 3), dtype=torch.float32))
+    out_50 = qf(torch.randn((2, 8, 50), dtype=torch.float32))
+    assert out_3.shape == (4, 3, 3)
+    assert out_50.shape == (2, 50, 3)
+    # Non-crossing guarantee in eval mode: q50 <= q90 <= q99 everywhere
+    diffs = np.diff(out_50.detach().numpy(), axis=-1)
+    assert (diffs >= -1e-7).all()
+
+    with pytest.raises(ValueError, match="seq_len"):
+        QuantileForecaster(seq_len=0)
+    with pytest.raises(ValueError, match="quantiles"):
+        QuantileForecaster(seq_len=4, quantiles=())
+    with pytest.raises(ValueError, match="quantiles"):
+        QuantileForecaster(seq_len=4, quantiles=(0.9, 0.5))
+    with pytest.raises(ValueError, match=r"0\.5"):
+        QuantileForecaster(seq_len=4, quantiles=(0.1, 0.9))
+
+
+def test_train_and_predict_quantile_forecaster_deterministic_and_beats_1lag_lstm_on_counts() -> (
+    None
+):
+    rng = np.random.default_rng(7)
+    n_steps = 120
+    n_sids = 12
+    t = np.arange(n_steps, dtype=np.float64)[:, None]
+    # Zero-inflated diurnal count process with occasional bursts
+    rate = np.maximum(0.0, 6.0 * np.sin(2.0 * np.pi * t / 12.0 + np.arange(n_sids) * 0.3))
+    counts = rng.poisson(rate).astype(np.float64)
+    counts[95, 0] = 120.0  # Test-period burst
+
+    lookback = 12
+    split_t = 70
+    scaler = ArcsinhScaler(min_scale=1.0, clip_non_negative=True).fit(counts[:split_t])
+    z = scaler.transform(counts)
+
+    windows = np.stack([z[i - lookback : i] for i in range(lookback, n_steps)], axis=0)
+    targets = z[lookback:]
+    tr_end = split_t - lookback
+    val_end = tr_end + 15
+
+    cfg = QuantileTrainingConfig(
+        quantiles=(0.5, 0.9, 0.99),
+        max_epochs=300,
+        batch_size=32,
+        learning_rate=1e-2,
+        patience=40,
+        seed=42,
+    )
+    res1 = train_quantile_forecaster(
+        windows[:tr_end],
+        targets[:tr_end],
+        val_x=windows[tr_end:val_end],
+        val_y=targets[tr_end:val_end],
+        config=cfg,
+    )
+    res2 = train_quantile_forecaster(
+        windows[:tr_end],
+        targets[:tr_end],
+        val_x=windows[tr_end:val_end],
+        val_y=targets[tr_end:val_end],
+        config=cfg,
+    )
+    assert res1.model_name == "Quantile Forecaster"
+    assert res1.loss_name == "Huber Pinball Loss"
+    assert res1.train_losses == pytest.approx(res2.train_losses, rel=1e-6, abs=1e-6)
+    assert len(res1.val_losses) == res1.epochs_run
+
+    q_scaled = predict_quantile_forecaster(res1.model, windows[val_end:])
+    assert isinstance(q_scaled, QuantileForecast)
+    q_raw = q_scaled.inverse_transform(scaler)
+    assert q_raw.median.shape == counts[val_end + lookback :].shape
+    assert q_raw.quantiles.shape == (*counts[val_end + lookback :].shape, 3)
+    assert (q_raw.level(0.5) <= q_raw.level(0.9) + 1e-9).all()
+    assert (q_raw.level(0.9) <= q_raw.level(0.99) + 1e-9).all()
+    assert (q_raw.median >= 0.0).all()
+
+    # Compare against leak-free 1-lag LSTM on the identical test slice
+    from sklearn.preprocessing import MinMaxScaler
+
+    mm = MinMaxScaler().fit(counts[:split_t])
+    mm_scaled = mm.transform(counts)
+    lstm_x = mm_scaled[:-1].reshape(-1, 1, n_sids)
+    lstm_y = mm_scaled[1:]
+    lstm_res = train_forecaster(
+        lstm_x[: split_t - 1],
+        lstm_y[: split_t - 1],
+        config=TrainingConfig(max_epochs=300, neurons=32, patience=40, seed=42),
+    )
+    lstm_pred = mm.inverse_transform(
+        predict_forecaster(lstm_res.model, lstm_x[val_end + lookback - 1 :])
+    )
+    true_test = counts[val_end + lookback :]
+    assert compute_rmse(true_test, q_raw.median) < compute_rmse(true_test, lstm_pred)

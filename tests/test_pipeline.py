@@ -11,22 +11,33 @@ import pandas as pd
 from matplotlib.figure import Figure
 
 from smart_network_sensor import (
+    ConformalConfig,
+    QuantileTrainingConfig,
     TrainingConfig,
     aggregate_by_sid,
     aggregate_meta_alerts,
     apply_plot_style,
     compute_rmse,
+    correlate_episodes,
     detect_anomalies,
+    detect_conformal_anomalies,
     parse_sotm34,
     plot_anomalies,
+    plot_conformal_pvalues,
     plot_prediction_error,
     plot_sid_timeseries,
     plot_training_history,
     predict_forecaster,
-    prepare_lstm_split,
+    predict_quantile_forecaster,
+    prepare_forecast_split,
+    scale_series,
+    score_alert_risk,
     select_top_sids,
+    series_to_supervised,
+    summarize_episodes,
     summarize_meta_alerts,
     train_forecaster,
+    train_quantile_forecaster,
 )
 
 NOTEBOOKS_DIR = Path(__file__).resolve().parent.parent / "notebooks"
@@ -135,25 +146,32 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     assert set(top_sids) == {"1001", "1002", "1003"}
     assert list(top_df.columns) == top_sids
 
-    scaler, split = prepare_lstm_split(top_df, top_sids)
-    assert split.train_x.ndim == 3
-    assert split.test_x.ndim == 3
-    assert len(split.test_index) == split.test_y.shape[0]
+    raw_arr = top_df.to_numpy(dtype=np.float64)
+    split_idx = len(raw_arr) // 2
+    scaler, _ = scale_series(raw_arr[:split_idx])
+    reframed = series_to_supervised(scaler.transform(raw_arr), top_sids, n_in=1, n_out=1)
+    vals = reframed.to_numpy(dtype=np.float64)
+    n_f = len(top_sids)
+    train_x = np.ascontiguousarray(vals[:split_idx, :-n_f].reshape(-1, 1, n_f))
+    train_y = np.ascontiguousarray(vals[:split_idx, -n_f:])
+    test_x = np.ascontiguousarray(vals[split_idx:, :-n_f].reshape(-1, 1, n_f))
+    test_y = np.ascontiguousarray(vals[split_idx:, -n_f:])
+    test_index = top_df.index[reframed.index.to_numpy(dtype=np.intp)[split_idx:]]
 
     config = TrainingConfig(max_epochs=40, neurons=8, batch_size=16, patience=20, seed=42)
-    result = train_forecaster(split.train_x, split.train_y, config=config)
+    result = train_forecaster(train_x, train_y, config=config)
     assert result.epochs_run >= 1
 
-    y_hat_scaled = predict_forecaster(result.model, split.test_x)
+    y_hat_scaled = predict_forecaster(result.model, test_x)
     y_hat = np.asarray(scaler.inverse_transform(y_hat_scaled), dtype=np.float64)
-    y_true = np.asarray(scaler.inverse_transform(split.test_y), dtype=np.float64)
+    y_true = np.asarray(scaler.inverse_transform(test_y), dtype=np.float64)
 
     rmse = compute_rmse(y_true, y_hat)
     assert math.isfinite(rmse)
     assert rmse >= 0.0
 
-    y_hat_df = pd.DataFrame(y_hat, columns=pd.Index(top_sids), index=split.test_index)
-    y_df = pd.DataFrame(y_true, columns=pd.Index(top_sids), index=split.test_index)
+    y_hat_df = pd.DataFrame(y_hat, columns=pd.Index(top_sids), index=test_index)
+    y_df = pd.DataFrame(y_true, columns=pd.Index(top_sids), index=test_index)
 
     anomalies = detect_anomalies(y_df, y_hat_df, freq)
     assert anomalies
@@ -204,6 +222,99 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
             leaked = list(plt.get_fignums())
             plt.close("all")
     assert leaked == []
+
+
+def test_quantile_conformal_episode_pipeline(tmp_path: Path) -> None:
+    log_path = _write_synthetic_sotm34_log(
+        tmp_path / "synthetic_v3.log",
+        total_hours=60,
+        burst_hour=50,
+    )
+    snort_df = parse_sotm34(log_path, default_year=2005)
+    grouped_df, freq = aggregate_by_sid(snort_df)
+    assert freq == "h"
+    assert len(grouped_df) == 60
+
+    top_df, top_sids = select_top_sids(snort_df, freq, n_sids=3)
+    scaler, split = prepare_forecast_split(
+        top_df,
+        top_sids,
+        lookback=6,
+        train_ratio=0.5,
+        val_ratio=0.2,
+    )
+    assert split.val_x is not None
+    assert split.val_y is not None
+    assert split.val_index is not None
+
+    q_cfg = QuantileTrainingConfig(max_epochs=80, patience=20, seed=42)
+    q_res = train_quantile_forecaster(
+        split.train_x,
+        split.train_y,
+        val_x=split.val_x,
+        val_y=split.val_y,
+        config=q_cfg,
+    )
+    q_val = predict_quantile_forecaster(q_res.model, split.val_x).inverse_transform(scaler)
+    q_test = predict_quantile_forecaster(q_res.model, split.test_x).inverse_transform(scaler)
+
+    val_df = pd.DataFrame(
+        scaler.inverse_transform(split.val_y),
+        columns=pd.Index(top_sids),
+        index=split.val_index,
+    )
+    test_df = pd.DataFrame(
+        scaler.inverse_transform(split.test_y),
+        columns=pd.Index(top_sids),
+        index=split.test_index,
+    )
+    pred_df = pd.DataFrame(q_test.median, columns=pd.Index(top_sids), index=split.test_index)
+
+    rmse = compute_rmse(test_df.to_numpy(), q_test.median)
+    assert math.isfinite(rmse)
+    assert rmse >= 0.0
+
+    conformal = detect_conformal_anomalies(
+        test_df,
+        q_test,
+        freq,
+        cal_actual=val_df,
+        cal_predicted=q_val,
+        config=ConformalConfig(alpha=0.05, regime_aware=True),
+    )
+    assert "1001" in conformal.anomalies
+
+    risk = score_alert_risk(snort_df, sid_p_values=conformal.sid_p_values, freq=freq)
+    episodes = correlate_episodes(
+        snort_df,
+        risk_scores=risk,
+        anomalies=conformal.anomalies,
+        test_start=split.test_index[0],
+    )
+    assert not episodes.empty
+
+    ep_summary = summarize_episodes(snort_df, episodes, test_start=split.test_index[0])
+    assert ep_summary.raw_test_alerts > 0
+    assert ep_summary.episode_count == len(episodes)
+    assert 0.0 < ep_summary.compression_ratio <= 100.0
+    assert ep_summary.priority1_recall == 100.0
+
+    matplotlib.use("Agg")
+    figs: list[Figure] = []
+    with plt.rc_context():
+        try:
+            apply_plot_style()
+            figs.append(plot_training_history(q_res))
+            figs.append(plot_prediction_error(test_df, pred_df))
+            figs.append(plot_anomalies(test_df, conformal.anomalies))
+            figs.append(plot_conformal_pvalues(conformal, alpha=0.05))
+            for fig in figs:
+                assert isinstance(fig, Figure)
+                fig.canvas.draw()
+        finally:
+            for fig in figs:
+                plt.close(fig)
+            plt.close("all")
 
 
 def test_notebooks_in_sync() -> None:

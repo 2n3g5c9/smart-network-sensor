@@ -1,4 +1,4 @@
-"""Smart Network Sensor: LSTM-based NIDS alert forecasting and meta-alert compression."""
+"""Smart Network Sensor: NIDS count forecasting, conformal calibration, and episode correlation."""
 
 from smart_network_sensor.anomalies import (
     META_ALERT_COLUMNS,
@@ -8,17 +8,38 @@ from smart_network_sensor.anomalies import (
     detect_anomalies,
     summarize_meta_alerts,
 )
+from smart_network_sensor.conformal import (
+    ConformalConfig,
+    ConformalResult,
+    PValueCombination,
+    detect_conformal_anomalies,
+)
+from smart_network_sensor.correlation import (
+    EPISODE_COLUMNS,
+    EpisodeSummary,
+    RiskWeights,
+    correlate_episodes,
+    score_alert_risk,
+    summarize_episodes,
+)
 from smart_network_sensor.model import (
     LSTMForecaster,
+    QuantileForecast,
+    QuantileForecaster,
+    QuantileTrainingConfig,
     TrainingConfig,
     TrainingResult,
     compute_rmse,
     predict_forecaster,
+    predict_quantile_forecaster,
     train_forecaster,
+    train_quantile_forecaster,
 )
 from smart_network_sensor.parsers import (
     ALERT_COLUMNS,
+    parse_snort3_json,
     parse_sotm34,
+    parse_suricata_eve,
     parse_threatglass,
     parse_usma_cdx,
 )
@@ -26,15 +47,17 @@ from smart_network_sensor.plotting import (
     PLOT_STYLE,
     apply_plot_style,
     plot_anomalies,
+    plot_conformal_pvalues,
     plot_prediction_error,
     plot_sid_timeseries,
     plot_training_history,
 )
 from smart_network_sensor.timeseries import (
+    ArcsinhScaler,
     Frequency,
     SupervisedSplit,
     aggregate_by_sid,
-    prepare_lstm_split,
+    prepare_forecast_split,
     scale_series,
     select_top_sids,
     series_to_supervised,
@@ -42,12 +65,22 @@ from smart_network_sensor.timeseries import (
 
 __all__ = [
     "ALERT_COLUMNS",
+    "EPISODE_COLUMNS",
     "META_ALERT_COLUMNS",
     "PLOT_STYLE",
     "AlertSummary",
     "AnomalyWindow",
+    "ArcsinhScaler",
+    "ConformalConfig",
+    "ConformalResult",
+    "EpisodeSummary",
     "Frequency",
     "LSTMForecaster",
+    "PValueCombination",
+    "QuantileForecast",
+    "QuantileForecaster",
+    "QuantileTrainingConfig",
+    "RiskWeights",
     "SupervisedSplit",
     "TrainingConfig",
     "TrainingResult",
@@ -55,19 +88,28 @@ __all__ = [
     "aggregate_meta_alerts",
     "apply_plot_style",
     "compute_rmse",
+    "correlate_episodes",
     "detect_anomalies",
+    "detect_conformal_anomalies",
+    "parse_snort3_json",
     "parse_sotm34",
+    "parse_suricata_eve",
     "parse_threatglass",
     "parse_usma_cdx",
     "plot_anomalies",
+    "plot_conformal_pvalues",
     "plot_prediction_error",
     "plot_sid_timeseries",
     "plot_training_history",
     "predict_forecaster",
-    "prepare_lstm_split",
+    "predict_quantile_forecaster",
+    "prepare_forecast_split",
     "scale_series",
+    "score_alert_risk",
     "select_top_sids",
     "series_to_supervised",
+    "summarize_episodes",
     "summarize_meta_alerts",
     "train_forecaster",
+    "train_quantile_forecaster",
 ]

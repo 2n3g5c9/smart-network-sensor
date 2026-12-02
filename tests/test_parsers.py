@@ -7,7 +7,9 @@ import pytest
 
 from smart_network_sensor.parsers import (
     ALERT_COLUMNS,
+    parse_snort3_json,
     parse_sotm34,
+    parse_suricata_eve,
     parse_threatglass,
     parse_usma_cdx,
 )
@@ -357,3 +359,118 @@ def test_parsers_preserve_input_order_for_identical_timestamps(tmp_path: Path) -
     assert list(parse_sotm34(sotm)["SID"]) == ["300", "100", "200"]
     assert list(parse_threatglass(tg)["SID"]) == ["300", "100", "200"]
     assert list(parse_usma_cdx(usma)["SID"]) == ["300", "100", "200"]
+
+
+def test_parse_suricata_eve_filters_non_alerts_normalizes_utc_and_preserves_ties(
+    tmp_path: Path,
+) -> None:
+    eve = tmp_path / "eve.json"
+    eve.write_text(
+        "\n".join(
+            [
+                '{"timestamp":"2026-03-10T14:00:05.000000+0200","event_type":"flow","src_ip":"1.1.1.1"}',
+                '{"timestamp":"2026-03-10T12:00:02.500000Z","event_type":"alert",'
+                '"src_ip":"10.0.0.5","src_port":54321,"dest_ip":"192.168.1.10","dest_port":443,'
+                '"alert":{"gid":1,"signature_id":2024001,"rev":3,'
+                '"signature":"ET EXPLOIT Remote Command Execution",'
+                '"category":"Attempted Admin","severity":1}}',
+                '{"timestamp":"2026-03-10T12:00:01.000000+00:00","event_type":"alert",'
+                '"src_ip":"10.0.0.8","dest_ip":"192.168.1.1",'
+                '"alert":{"signature_id":2100483,"signature":"GPL ICMP_INFO PING","severity":3}}',
+                '{"timestamp":"2026-03-10T12:00:01.000000+00:00","event_type":"alert",'
+                '"src_ip":"10.0.0.9","src_port":1111,"dest_ip":"192.168.1.2","dest_port":80,'
+                '"alert":{"gid":1,"signature_id":2000999,"rev":1,'
+                '"signature":"Second Tie","severity":2}}',
+                "not valid json line",
+                '{"timestamp":"bad-ts","event_type":"alert","src_ip":"1.1.1.1","dest_ip":"2.2.2.2",'
+                '"alert":{"signature_id":1,"signature":"Bad TS","severity":1}}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    df = parse_suricata_eve(eve)
+
+    assert tuple(df.columns) == ALERT_COLUMNS
+    assert pd.api.types.is_datetime64_any_dtype(df["Date"])
+    assert df["Date"].dt.tz is None
+    assert len(df) == 3
+    assert list(df["SID"]) == ["2100483", "2000999", "2024001"]
+
+    first = df.iloc[0]
+    assert _as_pydatetime(first["Date"]) == datetime(2026, 3, 10, 12, 0, 1)
+    assert first["GID"] == "1"
+    assert first["Rev"] == "1"
+    assert pd.isna(first["Classification"])
+    assert first["Priority"] == "3"
+    assert pd.isna(first["Psrc"])
+    assert pd.isna(first["Pdst"])
+
+    third = df.iloc[2]
+    assert _as_pydatetime(third["Date"]) == datetime(2026, 3, 10, 12, 0, 2, 500000)
+    assert third["SID"] == "2024001"
+    assert third["Rev"] == "3"
+    assert third["Description"] == "ET EXPLOIT Remote Command Execution"
+    assert third["Classification"] == "Attempted Admin"
+    assert third["Priority"] == "1"
+    assert third["IPsrc"] == "10.0.0.5"
+    assert third["Psrc"] == "54321"
+    assert third["IPdst"] == "192.168.1.10"
+    assert third["Pdst"] == "443"
+
+
+def test_parse_snort3_json_supports_addr_ports_and_src_ap_formats(tmp_path: Path) -> None:
+    snort3 = tmp_path / "alert_json.txt"
+    snort3.write_text(
+        "\n".join(
+            [
+                '{"timestamp":"03/15-09:30:00.250000","gid":1,"sid":4001,"rev":2,'
+                '"msg":"SERVER-WEBAPP SQLi","class":"Web Application Attack","priority":1,'
+                '"src_ap":"172.16.0.4:50500","dst_ap":"10.10.0.80:8080"}',
+                '{"timestamp":"2026-03-15T09:29:59.000000Z","gid":116,"sid":400,"rev":1,'
+                '"msg":"ICMP Echo","priority":3,"src_addr":"172.16.0.4","dst_addr":"10.10.0.80"}',
+                "malformed-json",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    df = parse_snort3_json(snort3, default_year=2026)
+
+    assert tuple(df.columns) == ALERT_COLUMNS
+    assert len(df) == 2
+    assert list(df["SID"]) == ["400", "4001"]
+
+    icmp = df.iloc[0]
+    assert _as_pydatetime(icmp["Date"]) == datetime(2026, 3, 15, 9, 29, 59)
+    assert icmp["GID"] == "116"
+    assert pd.isna(icmp["Classification"])
+    assert pd.isna(icmp["Psrc"])
+    assert pd.isna(icmp["Pdst"])
+
+    webapp = df.iloc[1]
+    assert _as_pydatetime(webapp["Date"]) == datetime(2026, 3, 15, 9, 30, 0, 250000)
+    assert webapp["IPsrc"] == "172.16.0.4"
+    assert webapp["Psrc"] == "50500"
+    assert webapp["IPdst"] == "10.10.0.80"
+    assert webapp["Pdst"] == "8080"
+
+
+def test_json_parsers_raise_on_missing_or_unmatched_files(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        parse_suricata_eve(tmp_path / "missing_eve.json")
+    with pytest.raises(FileNotFoundError):
+        parse_snort3_json(tmp_path / "missing_snort3.json")
+
+    empty_eve = tmp_path / "only_flows.json"
+    empty_eve.write_text(
+        '{"event_type":"flow","timestamp":"2026-01-01T00:00:00Z"}\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="No valid"):
+        parse_suricata_eve(empty_eve)
+    with pytest.raises(ValueError, match="No valid"):
+        parse_snort3_json(empty_eve)
+    with pytest.raises(ValueError, match="default_year"):
+        parse_snort3_json(empty_eve, default_year=0)

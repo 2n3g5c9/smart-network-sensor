@@ -7,9 +7,9 @@ import pandas as pd
 import pytest
 
 from smart_network_sensor.timeseries import (
-    SupervisedSplit,
+    ArcsinhScaler,
     aggregate_by_sid,
-    prepare_lstm_split,
+    prepare_forecast_split,
     scale_series,
     select_top_sids,
     series_to_supervised,
@@ -317,173 +317,123 @@ def test_series_to_supervised_supports_1d_input_and_validates_args() -> None:
         series_to_supervised(data_2d, cast(Any, b"ab"))
 
 
-def test_prepare_lstm_split_shapes_values_and_index_alignment() -> None:
-    index = pd.date_range("2020-01-01", periods=20, freq="h")
-    top_sids = ["200", "100"]
+def test_prepare_forecast_split_validation() -> None:
+    index = pd.date_range("2020-01-01", periods=6, freq="h")
     top_df = pd.DataFrame(
+        {"200": np.arange(6, dtype=np.float64), "100": np.arange(6, dtype=np.float64)},
+        index=index,
+    )
+
+    with pytest.raises(ValueError, match="top_sids"):
+        prepare_forecast_split(top_df, ["100", "200"], lookback=1)
+    with pytest.raises(ValueError, match="top_sids"):
+        prepare_forecast_split(pd.DataFrame(index=index), [], lookback=1)
+    with pytest.raises(ValueError, match="train_ratio"):
+        prepare_forecast_split(top_df, ["200", "100"], lookback=1, train_ratio=1.0)
+    with pytest.raises(TypeError, match="DatetimeIndex"):
+        prepare_forecast_split(
+            pd.DataFrame({"200": np.arange(6, dtype=np.float64)}), ["200"], lookback=1
+        )
+    with pytest.raises(TypeError, match="sequence of SID strings"):
+        prepare_forecast_split(top_df, "ab", lookback=1)
+    with pytest.raises(ValueError, match="at least"):
+        prepare_forecast_split(top_df.iloc[:2], ["200", "100"], lookback=2)
+
+    unsorted = pd.DatetimeIndex(
+        [
+            datetime(2020, 1, 1, 0),
+            datetime(2020, 1, 1, 2),
+            datetime(2020, 1, 1, 1),
+            datetime(2020, 1, 1, 3),
+        ]
+    )
+    with pytest.raises(ValueError, match="strictly increasing"):
+        prepare_forecast_split(
+            pd.DataFrame({"200": np.arange(4, dtype=np.float64)}, index=unsorted),
+            ["200"],
+            lookback=1,
+            val_ratio=0.0,
+        )
+
+
+def test_aggregate_and_select_top_sids_reindex_complete_regular_grid() -> None:
+    t0 = datetime(2020, 1, 1, 0, 0, 0)
+    alerts = pd.DataFrame(
+        [
+            {"Date": t0, "SID": "100"},
+            {"Date": t0, "SID": "100"},
+            {"Date": t0 + timedelta(hours=3), "SID": "200"},
+            {"Date": t0 + timedelta(hours=3), "SID": "200"},
+            # Non-top SID defines the final capture timestamp at t0 + 5h
+            {"Date": t0 + timedelta(hours=5), "SID": "300"},
+        ]
+    )
+
+    grouped, freq = aggregate_by_sid(alerts, min_periods=10)
+    top_df, top_sids = select_top_sids(alerts, freq, n_sids=2)
+
+    expected_idx = pd.date_range(t0, t0 + timedelta(hours=5), freq="h", name="Date")
+    assert freq == "h"
+    assert grouped.index.equals(expected_idx)
+    assert top_df.index.equals(expected_idx)
+    assert top_sids == ["100", "200"]
+    assert list(top_df["100"]) == [2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert list(top_df["200"]) == [0.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+
+
+def test_arcsinh_scaler_handles_all_zero_columns_spikes_and_roundtrip() -> None:
+    train = np.array([[0.0, 0.0], [0.0, 10.0], [0.0, 20.0]], dtype=np.float64)
+    scaler = ArcsinhScaler(min_scale=1.0, clip_non_negative=True)
+    scaled_train = scaler.fit_transform(train)
+
+    assert scaler.scales_.shape == (2,)
+    assert scaler.scales_[0] == pytest.approx(1.0)
+    assert scaler.scales_[1] == pytest.approx(10.0)
+    assert scaled_train[0, 0] == pytest.approx(0.0)
+    np.testing.assert_allclose(scaler.inverse_transform(scaled_train), train)
+
+    test = np.array([[5.0, 5000.0]], dtype=np.float64)
+    scaled_test = scaler.transform(test)
+    assert np.isfinite(scaled_test).all()
+    np.testing.assert_allclose(scaler.inverse_transform(scaled_test), test)
+
+    # Negative predictions clamp cleanly to 0.0 when clip_non_negative=True
+    neg = scaler.inverse_transform(np.array([[-2.0, -1.0]], dtype=np.float64))
+    np.testing.assert_allclose(neg, [[0.0, 0.0]])
+
+
+def test_prepare_forecast_split_creates_leak_free_train_val_test_windows() -> None:
+    index = pd.date_range("2020-01-01", periods=30, freq="h")
+    df = pd.DataFrame(
         {
-            "200": np.arange(20, dtype=np.float64),
-            "100": np.arange(100, 120, dtype=np.float64),
+            "100": np.linspace(0.0, 29.0, 30),
+            "200": np.zeros(30, dtype=np.float64),  # All-zero in train, spikes only in test
         },
         index=index,
     )
+    df.iloc[-1, 1] = 500.0
 
-    scaler, split = prepare_lstm_split(top_df, top_sids, train_ratio=0.5)
-
-    assert isinstance(split, SupervisedSplit)
-    assert split.train_x.ndim == 3
-    assert split.test_x.ndim == 3
-    assert split.train_x.shape == (10, 1, 2)
-    assert split.train_y.shape == (10, 2)
-    assert split.test_x.shape == (9, 1, 2)
-    assert split.test_y.shape == (9, 2)
-    assert isinstance(split.test_index, pd.DatetimeIndex)
-    assert len(split.test_index) == split.test_x.shape[0]
-    assert split.test_index.equals(top_df.index[-len(split.test_index) :])
-    assert split.train_x.flags.c_contiguous
-    assert split.train_y.flags.c_contiguous
-    assert split.test_x.flags.c_contiguous
-    assert split.test_y.flags.c_contiguous
-    assert not np.shares_memory(split.train_x, split.train_y)
-    assert not np.shares_memory(split.test_x, split.test_y)
-
-    # Verify inverse-transformed test_y matches top_df at test_index without warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        inv_test_y = scaler.inverse_transform(split.test_y)
-        inv_test_x = scaler.inverse_transform(split.test_x[:, 0, :])
-    np.testing.assert_allclose(inv_test_y, top_df.loc[split.test_index].to_numpy(dtype=np.float64))
-
-    # Verify inverse-transformed test_x matches immediately preceding timestep
-    expected_prev = top_df.iloc[-len(split.test_index) - 1 : -1].to_numpy(dtype=np.float64)
-    np.testing.assert_allclose(inv_test_x, expected_prev)
-
-
-def test_prepare_lstm_split_supports_single_sid_and_minimum_rows() -> None:
-    index = pd.date_range("2020-01-01", periods=3, freq="h")
-    top_df = pd.DataFrame({"200": [1.0, 2.0, 4.0]}, index=index)
-
-    scaler, split = prepare_lstm_split(top_df, ["200"], train_ratio=0.5)
-
-    assert split.train_x.shape == (1, 1, 1)
-    assert split.train_y.shape == (1, 1)
-    assert split.test_x.shape == (1, 1, 1)
-    assert split.test_y.shape == (1, 1)
-    assert split.test_index.equals(index[-1:])
-    np.testing.assert_allclose(scaler.inverse_transform(split.test_x[:, 0, :]), [[2.0]])
-    np.testing.assert_allclose(scaler.inverse_transform(split.test_y), [[4.0]])
-
-
-@pytest.mark.parametrize("n_rows", [0, 1, 2])
-def test_prepare_lstm_split_rejects_too_few_rows(n_rows: int) -> None:
-    index = pd.date_range("2020-01-01", periods=n_rows, freq="h")
-    top_df = pd.DataFrame(
-        {"200": np.arange(n_rows, dtype=np.float64), "100": np.arange(n_rows, dtype=np.float64)},
-        index=index,
+    scaler, split = prepare_forecast_split(
+        df,
+        ["100", "200"],
+        lookback=4,
+        train_ratio=0.5,
+        val_ratio=0.2,
     )
-    with pytest.raises(ValueError, match="at least"):
-        prepare_lstm_split(top_df, ["200", "100"])
 
+    assert isinstance(scaler, ArcsinhScaler)
+    assert scaler.scales_[1] == pytest.approx(1.0)  # Zero test leakage from the 500.0 tail spike
+    assert split.train_x.shape[1:] == (4, 2)
+    assert split.val_x is not None
+    assert split.val_y is not None
+    assert split.val_index is not None
+    assert split.val_x.shape[1:] == (4, 2)
+    assert split.test_x.shape[1:] == (4, 2)
+    assert len(split.val_index) == split.val_y.shape[0]
+    assert len(split.test_index) == split.test_y.shape[0]
+    assert split.val_index[-1] < split.test_index[0]
 
-def test_prepare_lstm_split_rejects_nan_resulting_in_too_few_samples() -> None:
-    index = pd.date_range("2020-01-01", periods=4, freq="h")
-    top_df = pd.DataFrame({"200": [1.0, np.nan, 3.0, 4.0]}, index=index)
-    with pytest.raises(ValueError, match="at least 2"):
-        prepare_lstm_split(top_df, ["200"])
-
-
-@pytest.mark.parametrize(
-    ("columns", "top_sids"),
-    [
-        (["100", "200"], ["200", "100"]),
-        (["200", "100"], ["200"]),
-        (["200"], ["200", "100"]),
-        (["200", "999"], ["200", "100"]),
-    ],
-)
-def test_prepare_lstm_split_rejects_column_sid_mismatch(
-    columns: list[str],
-    top_sids: list[str],
-) -> None:
-    index = pd.date_range("2020-01-01", periods=6, freq="h")
-    top_df = pd.DataFrame(
-        {col: np.arange(6, dtype=np.float64) for col in columns},
-        index=index,
+    np.testing.assert_allclose(
+        scaler.inverse_transform(split.test_y),
+        df.loc[split.test_index].to_numpy(dtype=np.float64),
     )
-    with pytest.raises(ValueError, match="top_sids"):
-        prepare_lstm_split(top_df, top_sids)
-
-
-def test_prepare_lstm_split_rejects_empty_sids_and_bad_train_ratio() -> None:
-    index = pd.date_range("2020-01-01", periods=6, freq="h")
-    with pytest.raises(ValueError, match="top_sids"):
-        prepare_lstm_split(pd.DataFrame(index=index), [])
-
-    top_df = pd.DataFrame({"200": np.arange(6, dtype=np.float64)}, index=index)
-    with pytest.raises(ValueError, match="train_ratio"):
-        prepare_lstm_split(top_df, ["200"], train_ratio=1.0)
-
-
-def test_prepare_lstm_split_rejects_non_datetime_index() -> None:
-    top_df = pd.DataFrame({"200": np.arange(6, dtype=np.float64)})
-    with pytest.raises(TypeError, match="DatetimeIndex"):
-        prepare_lstm_split(top_df, ["200"])
-
-
-def test_prepare_lstm_split_rejects_bare_string_or_bytes_top_sids() -> None:
-    index = pd.date_range("2020-01-01", periods=6, freq="h")
-    top_df = pd.DataFrame(
-        {"a": np.arange(6, dtype=np.float64), "b": np.arange(6, dtype=np.float64)},
-        index=index,
-    )
-    with pytest.raises(TypeError, match="sequence of SID strings"):
-        prepare_lstm_split(top_df, "ab")
-    with pytest.raises(TypeError, match="sequence of SID strings"):
-        prepare_lstm_split(top_df, cast(Any, b"ab"))
-
-
-@pytest.mark.parametrize(
-    "bad_index",
-    [
-        pd.DatetimeIndex(
-            [
-                datetime(2020, 1, 1, 0),
-                datetime(2020, 1, 1, 2),
-                datetime(2020, 1, 1, 1),
-                datetime(2020, 1, 1, 3),
-            ]
-        ),
-        pd.DatetimeIndex(
-            [
-                datetime(2020, 1, 1, 0),
-                datetime(2020, 1, 1, 1),
-                datetime(2020, 1, 1, 1),
-                datetime(2020, 1, 1, 2),
-            ]
-        ),
-        pd.DatetimeIndex(
-            [
-                datetime(2020, 1, 1, 0),
-                pd.NaT,
-                datetime(2020, 1, 1, 2),
-                datetime(2020, 1, 1, 3),
-            ]
-        ),
-    ],
-)
-def test_prepare_lstm_split_rejects_non_strictly_increasing_index(
-    bad_index: pd.DatetimeIndex,
-) -> None:
-    top_df = pd.DataFrame({"200": np.arange(len(bad_index), dtype=np.float64)}, index=bad_index)
-    with pytest.raises(ValueError, match="strictly increasing"):
-        prepare_lstm_split(top_df, ["200"])
-
-
-def test_prepare_lstm_split_keeps_test_index_aligned_when_trailing_nan_dropped() -> None:
-    index = pd.date_range("2020-01-01", periods=6, freq="h")
-    top_df = pd.DataFrame({"200": [1.0, 2.0, 3.0, 4.0, 5.0, np.nan]}, index=index)
-
-    scaler, split = prepare_lstm_split(top_df, ["200"], train_ratio=0.5)
-
-    assert split.test_index.equals(index[4:5])
-    np.testing.assert_allclose(scaler.inverse_transform(split.test_y), [[5.0]])

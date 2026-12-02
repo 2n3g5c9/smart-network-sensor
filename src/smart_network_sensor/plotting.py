@@ -3,7 +3,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from datetime import tzinfo
-from typing import Final
+from typing import Any, Final
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -15,6 +15,7 @@ from matplotlib.ticker import MaxNLocator
 from numpy.typing import NDArray
 
 from smart_network_sensor.anomalies import AnomalyWindow
+from smart_network_sensor.conformal import ConformalResult
 from smart_network_sensor.model import TrainingResult
 
 PLOT_STYLE: Final[str] = "seaborn-v0_8-colorblind"
@@ -171,11 +172,11 @@ def plot_sid_timeseries(
 
 
 def plot_training_history(
-    result: TrainingResult,
+    result: TrainingResult[Any],
     *,
     figsize: tuple[float, float] = (16.0, 4.0),
 ) -> Figure:
-    """Plot LSTM training (and optional validation) MAE loss curves."""
+    """Plot model training (and optional validation) loss curves."""
     validated_figsize = _validate_figsize(figsize)
     if len(result.train_losses) == 0:
         msg = "result.train_losses must not be empty"
@@ -204,9 +205,9 @@ def plot_training_history(
         ax.plot(train_losses, label="train")
         if val_losses is not None:
             ax.plot(val_losses, label="val")
-        ax.set_title(f"LSTM Training Loss (stopped at epoch {result.epochs_run})")
+        ax.set_title(f"{result.model_name} Training Loss (stopped at epoch {result.epochs_run})")
         ax.set_xlabel("Epoch")
-        ax.set_ylabel("MAE Loss")
+        ax.set_ylabel(result.loss_name)
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         ax.legend()
     except Exception:
@@ -260,6 +261,47 @@ def plot_anomalies(
         )
         for xmin, xmax in spans:
             ax.axvspan(xmin, xmax, color="red", alpha=0.1)
+    except Exception:
+        plt.close(fig)
+        raise
+    return fig
+
+
+def plot_conformal_pvalues(
+    result: ConformalResult,
+    *,
+    alpha: float = 0.02,
+    figsize: tuple[float, float] = (16.0, 4.0),
+) -> Figure:
+    """Plot sensor-wide calibrated conformal p-values on a log scale with threshold alpha."""
+    validated_figsize = _validate_figsize(figsize)
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, int | float)
+        or not math.isfinite(alpha)
+        or not 0.0 < float(alpha) < 1.0
+    ):
+        msg = f"alpha must be strictly between 0 and 1, got {alpha!r}"
+        raise ValueError(msg)
+    if result.global_p_values.empty:
+        msg = "result.global_p_values must not be empty"
+        raise ValueError(msg)
+
+    pvals = np.clip(result.global_p_values.to_numpy(dtype=np.float64), 1e-12, 1.0)
+    fig, ax = plt.subplots(figsize=validated_figsize)
+    try:
+        _plot_indexed_series(
+            ax,
+            result.global_p_values.index,
+            pvals,
+            title="Calibrated Conformal Sensor p-values",
+        )
+        ax.axhline(
+            float(alpha), color="crimson", linestyle="--", linewidth=1.2, label=f"alpha={alpha:g}"
+        )
+        ax.set_yscale("log")
+        ax.set_ylabel("Conformal p-value")
+        ax.legend()
     except Exception:
         plt.close(fig)
         raise

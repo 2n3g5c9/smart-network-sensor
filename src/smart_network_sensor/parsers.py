@@ -1,10 +1,11 @@
-"""Parsers for raw Snort NIDS alert captures."""
+"""Parsers for raw Snort and Suricata NIDS alert captures."""
 
+import json
 import re
 from collections.abc import Iterable, Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import pandas as pd
 
@@ -126,15 +127,57 @@ def _iter_alert_blocks(lines: Iterable[str]) -> Iterator[str]:
         yield " ".join(current_parts)
 
 
-def _build_alerts_dataframe(rows: list[_AlertRow], source_path: Path) -> pd.DataFrame:
+def _build_alerts_dataframe(
+    rows: list[_AlertRow],
+    source_path: Path,
+    *,
+    label: str = "Snort",
+) -> pd.DataFrame:
     if not rows:
-        msg = f"No valid Snort alerts found in {source_path}"
+        msg = f"No valid {label} alerts found in {source_path}"
         raise ValueError(msg)
     return (
         pd.DataFrame(rows, columns=list(ALERT_COLUMNS))
         .sort_values(by="Date", kind="mergesort")
         .reset_index(drop=True)
     )
+
+
+def _parse_iso_or_numeric_date(
+    raw_date: object, *, default_year: int | None = None
+) -> datetime | None:
+    if not isinstance(raw_date, str) or not raw_date.strip():
+        return None
+    text = raw_date.strip()
+    # Normalize compact +HHMM/-HHMM timezone suffix (common in Suricata EVE) to +HH:MM
+    if len(text) >= 5 and text[-5] in ("+", "-") and text[-4:].isdigit():
+        text = f"{text[:-2]}:{text[-2:]}"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        if default_year is not None:
+            return _parse_numeric_date(text, default_year)
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(UTC).replace(tzinfo=None)
+    return parsed
+
+
+def _opt_str(value: object) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _split_ap(ap: object) -> tuple[str | None, str | None]:
+    text = _opt_str(ap)
+    if text is None:
+        return None, None
+    if ":" in text and text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        return (host or None), (port if port.isdigit() else None)
+    return text, None
 
 
 def _extract_row(matched: re.Match[str], parsed_date: datetime) -> _AlertRow:
@@ -211,3 +254,117 @@ def parse_usma_cdx(path: Path | str, *, default_year: int = 2009) -> pd.DataFram
             rows.append(_extract_row(matched, parsed_date))
 
     return _build_alerts_dataframe(rows, file_path)
+
+
+def _iter_jsonl_dicts(file_path: Path) -> Iterator[dict[str, Any]]:
+    with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                payload: Any = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                yield payload
+
+
+def parse_suricata_eve(path: Path | str) -> pd.DataFrame:
+    """Parse Suricata EVE JSON-Lines alert records into normalized UTC timestamps."""
+    file_path = Path(path)
+    rows: list[_AlertRow] = []
+
+    for payload in _iter_jsonl_dicts(file_path):
+        if payload.get("event_type") != "alert":
+            continue
+
+        parsed_date = _parse_iso_or_numeric_date(payload.get("timestamp"))
+        alert_obj = payload.get("alert")
+        if parsed_date is None or not isinstance(alert_obj, dict):
+            continue
+
+        sid = _opt_str(alert_obj.get("signature_id"))
+        desc = _opt_str(alert_obj.get("signature"))
+        prio = _opt_str(alert_obj.get("severity"))
+        ip_src = _opt_str(payload.get("src_ip"))
+        ip_dst = _opt_str(payload.get("dest_ip"))
+        if sid is None or desc is None or prio is None or ip_src is None or ip_dst is None:
+            continue
+
+        gid = _opt_str(alert_obj.get("gid")) or "1"
+        rev = _opt_str(alert_obj.get("rev")) or "1"
+        classification = _opt_str(alert_obj.get("category"))
+        p_src = _opt_str(payload.get("src_port"))
+        p_dst = _opt_str(payload.get("dest_port"))
+        rows.append(
+            (
+                parsed_date,
+                gid,
+                sid,
+                rev,
+                desc,
+                classification,
+                prio,
+                ip_src,
+                p_src,
+                ip_dst,
+                p_dst,
+            )
+        )
+
+    return _build_alerts_dataframe(rows, file_path, label="Suricata EVE")
+
+
+def parse_snort3_json(path: Path | str, *, default_year: int = 2026) -> pd.DataFrame:
+    """Parse Snort 3 ``alert_json`` JSON-Lines records into normalized alerts."""
+    _validate_year(default_year)
+    file_path = Path(path)
+    rows: list[_AlertRow] = []
+
+    for payload in _iter_jsonl_dicts(file_path):
+        parsed_date = _parse_iso_or_numeric_date(
+            payload.get("timestamp"),
+            default_year=default_year,
+        )
+        sid = _opt_str(payload.get("sid"))
+        desc = _opt_str(payload.get("msg"))
+        prio = _opt_str(payload.get("priority"))
+        if parsed_date is None or sid is None or desc is None or prio is None:
+            continue
+
+        ip_src = _opt_str(payload.get("src_addr"))
+        p_src = _opt_str(payload.get("src_port"))
+        if ip_src is None:
+            ip_src, ap_psrc = _split_ap(payload.get("src_ap"))
+            p_src = p_src or ap_psrc
+
+        ip_dst = _opt_str(payload.get("dst_addr"))
+        p_dst = _opt_str(payload.get("dst_port"))
+        if ip_dst is None:
+            ip_dst, ap_pdst = _split_ap(payload.get("dst_ap"))
+            p_dst = p_dst or ap_pdst
+
+        if ip_src is None or ip_dst is None:
+            continue
+
+        gid = _opt_str(payload.get("gid")) or "1"
+        rev = _opt_str(payload.get("rev")) or "1"
+        classification = _opt_str(payload.get("class"))
+        rows.append(
+            (
+                parsed_date,
+                gid,
+                sid,
+                rev,
+                desc,
+                classification,
+                prio,
+                ip_src,
+                p_src,
+                ip_dst,
+                p_dst,
+            )
+        )
+
+    return _build_alerts_dataframe(rows, file_path, label="Snort 3 JSON")
