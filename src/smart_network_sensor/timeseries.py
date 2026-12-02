@@ -3,16 +3,24 @@
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final, Literal, Self
+from datetime import datetime
+from typing import Final, Self
 
 import numpy as np
-import pandas as pd
+import polars as pl
 from numpy.typing import NDArray
 from sklearn.preprocessing import MinMaxScaler
 
-type Frequency = Literal["D", "h"]
+from smart_network_sensor._validation import (
+    POLARS_FREQ,
+    Frequency,
+    validate_alerts_frame,
+    validate_datetime_column,
+    validate_frequency,
+    validate_positive_float,
+    validate_positive_int,
+)
 
-_VALID_FREQUENCIES: Final[tuple[Frequency, ...]] = ("D", "h")
 _SINH_CLIP: Final[float] = 80.0
 
 
@@ -24,10 +32,25 @@ class SupervisedSplit:
     train_y: NDArray[np.float64]
     test_x: NDArray[np.float64]
     test_y: NDArray[np.float64]
-    test_index: pd.DatetimeIndex
+    test_index: pl.Series
     val_x: NDArray[np.float64] | None = None
     val_y: NDArray[np.float64] | None = None
-    val_index: pd.DatetimeIndex | None = None
+    val_index: pl.Series | None = None
+
+
+def _to_float64_array(values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
+    if isinstance(values, pl.DataFrame):
+        if values.height == 0 or values.width == 0:
+            return np.empty(values.shape, dtype=np.float64)
+        for col, dtype in values.schema.items():
+            if not dtype.is_numeric():
+                msg = f"values column {col!r} must be numeric, got dtype {dtype}"
+                raise ValueError(msg)
+        return np.asarray(
+            values.select(pl.all().cast(pl.Float64)).to_numpy(order="c"),
+            dtype=np.float64,
+        )
+    return np.asarray(values, dtype=np.float64)
 
 
 class ArcsinhScaler:
@@ -39,14 +62,7 @@ class ArcsinhScaler:
     """
 
     def __init__(self, *, min_scale: float = 1.0, clip_non_negative: bool = True) -> None:
-        if (
-            isinstance(min_scale, bool)
-            or not isinstance(min_scale, int | float)
-            or not math.isfinite(min_scale)
-            or min_scale <= 0.0
-        ):
-            msg = f"min_scale must be a finite number > 0, got {min_scale!r}"
-            raise ValueError(msg)
+        validate_positive_float(min_scale, "min_scale")
         if not isinstance(clip_non_negative, bool):
             msg = f"clip_non_negative must be a bool, got {clip_non_negative!r}"
             raise ValueError(msg)
@@ -54,7 +70,7 @@ class ArcsinhScaler:
         self.clip_non_negative = clip_non_negative
         self.scales_: NDArray[np.float64] = np.empty(0, dtype=np.float64)
 
-    def fit(self, values: pd.DataFrame | NDArray[np.float64]) -> Self:
+    def fit(self, values: pl.DataFrame | NDArray[np.float64]) -> Self:
         """Estimate per-feature scales from training observations."""
         array = _validate_2d_scale_input(values)
         col_means = np.nanmean(np.abs(array), axis=0)
@@ -64,12 +80,12 @@ class ArcsinhScaler:
         )
         return self
 
-    def transform(self, values: pd.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
+    def transform(self, values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
         """Apply ``arcsinh(x / scale)`` elementwise."""
         if self.scales_.size == 0:
             msg = "ArcsinhScaler must be fitted before calling transform"
             raise ValueError(msg)
-        array = np.asarray(values, dtype=np.float64)
+        array = _to_float64_array(values)
         if array.ndim != 2 or array.shape[1] != self.scales_.shape[0]:
             msg = (
                 f"Expected 2D array with {self.scales_.shape[0]} features, got shape {array.shape}"
@@ -77,16 +93,16 @@ class ArcsinhScaler:
             raise ValueError(msg)
         return np.ascontiguousarray(np.arcsinh(array / self.scales_), dtype=np.float64)
 
-    def fit_transform(self, values: pd.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
+    def fit_transform(self, values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
         """Fit scales on ``values`` and return ``arcsinh``-scaled array."""
         return self.fit(values).transform(values)
 
-    def inverse_transform(self, values: pd.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
+    def inverse_transform(self, values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
         """Invert ``arcsinh`` scaling back to raw count units."""
         if self.scales_.size == 0:
             msg = "ArcsinhScaler must be fitted before calling inverse_transform"
             raise ValueError(msg)
-        array = np.asarray(values, dtype=np.float64)
+        array = _to_float64_array(values)
         if array.ndim != 2 or array.shape[1] != self.scales_.shape[0]:
             msg = (
                 f"Expected 2D array with {self.scales_.shape[0]} features, got shape {array.shape}"
@@ -97,31 +113,6 @@ class ArcsinhScaler:
         if self.clip_non_negative:
             inv = np.where(inv < 0.0, 0.0, inv)
         return np.ascontiguousarray(inv, dtype=np.float64)
-
-
-def _validate_positive_int(value: int, name: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        msg = f"{name} must be >= 1, got {value}"
-        raise ValueError(msg)
-
-
-def _validate_alerts(alerts: pd.DataFrame) -> None:
-    if alerts.empty:
-        msg = "alerts must not be empty"
-        raise ValueError(msg)
-    missing = [col for col in ("Date", "SID") if col not in alerts.columns]
-    if missing:
-        msg = f"alerts is missing required columns: {', '.join(missing)}"
-        raise ValueError(msg)
-    if not pd.api.types.is_datetime64_any_dtype(alerts["Date"]):
-        msg = f"alerts['Date'] must have a datetime dtype, got {alerts['Date'].dtype}"
-        raise ValueError(msg)
-
-
-def _validate_frequency(freq: Frequency) -> None:
-    if freq not in _VALID_FREQUENCIES:
-        msg = f"freq must be one of {_VALID_FREQUENCIES}, got {freq!r}"
-        raise ValueError(msg)
 
 
 def _validate_train_ratio(train_ratio: float) -> None:
@@ -152,8 +143,8 @@ def _validate_sids_sequence(sids: Sequence[str], name: str) -> list[str]:
     return list(sids)
 
 
-def _validate_2d_scale_input(values: pd.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
-    array = np.asarray(values, dtype=np.float64)
+def _validate_2d_scale_input(values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
+    array = _to_float64_array(values)
     if array.ndim != 2 or array.shape[0] == 0 or array.shape[1] == 0:
         msg = f"values must be a non-empty 2D array, got shape {array.shape}"
         raise ValueError(msg)
@@ -172,42 +163,82 @@ def _compute_split_index(n_rows: int, train_ratio: float, *, subject: str) -> in
     return min(max(split_idx, 1), n_rows - 1)
 
 
+def _normalize_sids(sids: pl.Series) -> pl.Series:
+    if sids.dtype == pl.Object:
+        return pl.Series(
+            "SID",
+            [None if v is None else str(v) for v in sids.to_list()],
+            dtype=pl.String,
+        )
+    return sids.cast(pl.String).alias("SID")
+
+
 def _group_counts(
-    dates: pd.Series,
-    sids: pd.Series,
+    dates: pl.Series,
+    sids: pl.Series,
     freq: Frequency,
     *,
-    bounds: tuple[pd.Timestamp, pd.Timestamp] | None = None,
-) -> pd.DataFrame:
-    buckets = dates.dt.floor(freq)
-    grouped = pd.crosstab(buckets, sids).astype(np.float64)
-    if grouped.empty:
+    bounds: tuple[datetime, datetime] | None = None,
+) -> pl.DataFrame:
+    pl_freq = POLARS_FREQ[freq]
+    dt_dtype = dates.dtype
+    if not isinstance(dt_dtype, pl.Datetime):
+        msg = f"dates must have a datetime dtype, got {dt_dtype}"
+        raise ValueError(msg)
+
+    long_counts = (
+        pl.DataFrame({"Date": dates, "SID": sids})
+        .lazy()
+        .filter(pl.col("Date").is_not_null() & pl.col("SID").is_not_null())
+        .with_columns(pl.col("Date").dt.truncate(pl_freq))
+        .group_by("Date", "SID")
+        .agg(pl.len().cast(pl.Float64).alias("count"))
+        .collect()
+    )
+    if long_counts.is_empty():
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
 
-    dt_index = pd.DatetimeIndex(grouped.index)
-    start_ts = dt_index.min() if bounds is None else bounds[0]
-    end_ts = dt_index.max() if bounds is None else bounds[1]
-    regular_index = pd.date_range(
+    grouped = long_counts.pivot("SID", index="Date", values="count", sort_columns=True)
+
+    if bounds is None:
+        raw_start = grouped["Date"].min()
+        raw_end = grouped["Date"].max()
+        if not isinstance(raw_start, datetime) or not isinstance(raw_end, datetime):
+            msg = "alerts contains no valid Date/SID rows"
+            raise ValueError(msg)
+        start_ts, end_ts = raw_start, raw_end
+    else:
+        start_ts, end_ts = bounds
+
+    regular_dates = pl.datetime_range(
         start=start_ts,
         end=end_ts,
-        freq=freq,
-        tz=dt_index.tz,
-        name=dt_index.name or "Date",
+        interval=pl_freq,
+        time_unit=dt_dtype.time_unit,
+        time_zone=dt_dtype.time_zone,
+        eager=True,
+    ).alias("Date")
+
+    return (
+        pl.DataFrame({"Date": regular_dates})
+        .lazy()
+        .join(grouped.lazy(), on="Date", how="left", maintain_order="left")
+        .with_columns(pl.exclude("Date").fill_null(0.0).cast(pl.Float64))
+        .collect()
     )
-    return grouped.reindex(regular_index, fill_value=0.0)
 
 
 def aggregate_by_sid(
-    alerts: pd.DataFrame,
+    alerts: pl.DataFrame,
     *,
     min_periods: int = 100,
-) -> tuple[pd.DataFrame, Frequency]:
+) -> tuple[pl.DataFrame, Frequency]:
     """Aggregate alert counts per SID onto a complete daily or hourly grid."""
-    _validate_alerts(alerts)
-    _validate_positive_int(min_periods, "min_periods")
+    validate_alerts_frame(alerts, ("Date", "SID"), require_non_empty=True)
+    validate_positive_int(min_periods, "min_periods")
 
-    normalized_sids = alerts["SID"].astype("string")
+    normalized_sids = _normalize_sids(alerts["SID"])
     freq: Frequency = "D"
     grouped = _group_counts(alerts["Date"], normalized_sids, freq)
     if len(grouped) < min_periods:
@@ -217,38 +248,67 @@ def aggregate_by_sid(
 
 
 def select_top_sids(
-    alerts: pd.DataFrame,
+    alerts: pl.DataFrame,
     freq: Frequency,
     n_sids: int,
-) -> tuple[pd.DataFrame, list[str]]:
+) -> tuple[pl.DataFrame, list[str]]:
     """Aggregate counts for the top-N most frequent SIDs on a complete regular grid."""
-    _validate_alerts(alerts)
-    _validate_frequency(freq)
-    _validate_positive_int(n_sids, "n_sids")
+    validate_alerts_frame(alerts, ("Date", "SID"), require_non_empty=True)
+    validate_frequency(freq)
+    validate_positive_int(n_sids, "n_sids")
 
-    normalized_sids = alerts["SID"].astype("string")
-    valid_mask = alerts["Date"].notna() & normalized_sids.notna()
-    if not bool(valid_mask.any()):
+    normalized_sids = _normalize_sids(alerts["SID"])
+    valid = (
+        pl.DataFrame({"Date": alerts["Date"], "SID": normalized_sids})
+        .lazy()
+        .filter(pl.col("Date").is_not_null() & pl.col("SID").is_not_null())
+        .collect()
+    )
+    if valid.is_empty():
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
 
-    counts = normalized_sids[valid_mask].value_counts()
-    counts = counts[counts > 0]
-    top_sids = [str(sid) for sid in counts.head(n_sids).index.tolist()]
-    if not top_sids:
+    top_sids = (
+        valid.lazy()
+        .group_by("SID")
+        .agg(pl.len().alias("count"))
+        .sort(["count", "SID"], descending=[True, False])
+        .head(n_sids)
+        .collect()["SID"]
+        .to_list()
+    )
+
+    pl_freq = POLARS_FREQ[freq]
+    bounds_df = valid.select(
+        pl.col("Date").dt.truncate(pl_freq).min().alias("start"),
+        pl.col("Date").dt.truncate(pl_freq).max().alias("end"),
+    )
+    start_ts = bounds_df["start"][0]
+    end_ts = bounds_df["end"][0]
+    if not isinstance(start_ts, datetime) or not isinstance(end_ts, datetime):
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
 
-    valid_floored = alerts.loc[valid_mask, "Date"].dt.floor(freq)
-    bounds = (valid_floored.min(), valid_floored.max())
-    mask = valid_mask & normalized_sids.isin(top_sids)
-    grouped = _group_counts(alerts.loc[mask, "Date"], normalized_sids[mask], freq, bounds=bounds)
-    top_df = grouped.reindex(columns=pd.Index(top_sids, name="SID"), fill_value=0.0)
+    filtered = valid.filter(pl.col("SID").is_in(top_sids))
+    grouped = _group_counts(
+        filtered["Date"],
+        filtered["SID"],
+        freq,
+        bounds=(start_ts, end_ts),
+    )
+    available = set(grouped.columns)
+    top_df = grouped.select(
+        "Date",
+        *(
+            pl.col(sid) if sid in available else pl.lit(0.0, dtype=pl.Float64).alias(sid)
+            for sid in top_sids
+        ),
+    )
     return top_df, top_sids
 
 
 def scale_series(
-    values: pd.DataFrame | NDArray[np.float64],
+    values: pl.DataFrame | NDArray[np.float64],
 ) -> tuple[MinMaxScaler, NDArray[np.float64]]:
     """Scale a 2D feature matrix to [0, 1] using MinMaxScaler."""
     array = _validate_2d_scale_input(values)
@@ -260,17 +320,17 @@ def scale_series(
     return scaler, scaled
 
 
-def series_to_supervised(
+def _build_supervised_frame(
     data: NDArray[np.float64],
     sids: Sequence[str],
     *,
-    n_in: int = 1,
-    n_out: int = 1,
-    dropnan: bool = True,
-) -> pd.DataFrame:
-    """Frame a multivariate time series as lagged (X, y) supervised columns."""
-    _validate_positive_int(n_in, "n_in")
-    _validate_positive_int(n_out, "n_out")
+    n_in: int,
+    n_out: int,
+    dropnan: bool,
+    include_row_index: bool = False,
+) -> pl.DataFrame:
+    validate_positive_int(n_in, "n_in")
+    validate_positive_int(n_out, "n_out")
     sid_list = _validate_sids_sequence(sids, "sids")
 
     array = np.asarray(data, dtype=np.float64)
@@ -278,7 +338,10 @@ def series_to_supervised(
         msg = f"data must be a 1D or 2D array, got {array.ndim}D"
         raise ValueError(msg)
 
-    n_vars = 1 if array.ndim == 1 else array.shape[1]
+    if array.ndim == 1:
+        array = array[:, None]
+
+    n_vars = array.shape[1]
     if n_vars < 1:
         msg = "data must contain at least 1 feature column"
         raise ValueError(msg)
@@ -286,52 +349,67 @@ def series_to_supervised(
         msg = f"Length of sids ({len(sid_list)}) must match feature count ({n_vars})"
         raise ValueError(msg)
 
-    base_frame = pd.DataFrame(array)
-    cols: list[pd.DataFrame] = []
-    names: list[str] = []
+    base_cols = [f"_c{i}" for i in range(n_vars)]
+    lf = pl.from_numpy(array, schema=base_cols).lazy()
+
+    exprs: list[pl.Expr] = []
+    if include_row_index:
+        lf = lf.with_row_index("_row_pos")
+        exprs.append(pl.col("_row_pos"))
 
     for lag in range(n_in, 0, -1):
-        cols.append(base_frame.shift(lag))
-        names.extend(f"{sid}(t-{lag})" for sid in sid_list)
+        for col_name, sid in zip(base_cols, sid_list, strict=True):
+            exprs.append(pl.col(col_name).shift(lag).alias(f"{sid}(t-{lag})"))
 
     for step in range(n_out):
-        cols.append(base_frame.shift(-step))
         suffix = "(t)" if step == 0 else f"(t+{step})"
-        names.extend(f"{sid}{suffix}" for sid in sid_list)
+        for col_name, sid in zip(base_cols, sid_list, strict=True):
+            exprs.append(pl.col(col_name).shift(-step).alias(f"{sid}{suffix}"))
 
-    reframed = pd.concat(cols, axis=1)
-    reframed.columns = pd.Index(names)
+    lf = lf.select(exprs)
     if dropnan:
-        reframed = reframed.dropna()
-    return reframed
+        target = pl.exclude("_row_pos") if include_row_index else pl.all()
+        lf = lf.filter(pl.all_horizontal(target.is_not_null() & target.is_not_nan()))
+    return lf.collect()
+
+
+def series_to_supervised(
+    data: NDArray[np.float64],
+    sids: Sequence[str],
+    *,
+    n_in: int = 1,
+    n_out: int = 1,
+    dropnan: bool = True,
+) -> pl.DataFrame:
+    """Frame a multivariate time series as lagged (X, y) supervised columns."""
+    return _build_supervised_frame(
+        data,
+        sids,
+        n_in=n_in,
+        n_out=n_out,
+        dropnan=dropnan,
+        include_row_index=False,
+    )
 
 
 def _validate_top_frame(
-    top_df: pd.DataFrame,
+    top_df: pl.DataFrame,
     top_sids: Sequence[str],
     *,
     min_rows: int,
-) -> tuple[NDArray[np.float64], list[str], pd.DatetimeIndex]:
+) -> tuple[NDArray[np.float64], list[str], pl.Series]:
     expected_sids = _validate_sids_sequence(top_sids, "top_sids")
     if not expected_sids:
         msg = "top_sids must not be empty"
         raise ValueError(msg)
 
-    actual_columns = list(top_df.columns)
+    dt_series = validate_datetime_column(top_df, "top_df")
+    actual_columns = [col for col in top_df.columns if col != "Date"]
     if actual_columns != expected_sids:
         msg = (
             "top_df columns must match top_sids in length and order: "
             f"got {actual_columns!r}, expected {expected_sids!r}"
         )
-        raise ValueError(msg)
-
-    if not isinstance(top_df.index, pd.DatetimeIndex):
-        msg = f"top_df must have a DatetimeIndex, got {type(top_df.index).__name__}"
-        raise TypeError(msg)
-
-    dt_index = top_df.index
-    if dt_index.isna().any() or not dt_index.is_monotonic_increasing or dt_index.has_duplicates:
-        msg = "top_df index must be strictly increasing without duplicate timestamps"
         raise ValueError(msg)
 
     if len(top_df) < min_rows:
@@ -341,12 +419,12 @@ def _validate_top_frame(
         )
         raise ValueError(msg)
 
-    raw_array = _validate_2d_scale_input(top_df)
-    return raw_array, expected_sids, dt_index
+    raw_array = _validate_2d_scale_input(top_df.select(expected_sids))
+    return raw_array, expected_sids, dt_series
 
 
 def prepare_forecast_split(
-    top_df: pd.DataFrame,
+    top_df: pl.DataFrame,
     top_sids: Sequence[str],
     *,
     lookback: int = 24,
@@ -356,27 +434,28 @@ def prepare_forecast_split(
     """Split a time-series frame into train/(optional val)/test arrays with ``ArcsinhScaler``."""
     _validate_train_ratio(train_ratio)
     _validate_val_ratio(val_ratio, train_ratio)
-    _validate_positive_int(lookback, "lookback")
+    validate_positive_int(lookback, "lookback")
     min_samples = 3 if val_ratio > 0.0 else 2
-    raw_array, expected_sids, dt_index = _validate_top_frame(
+    raw_array, expected_sids, dt_series = _validate_top_frame(
         top_df,
         top_sids,
         min_rows=lookback + min_samples,
     )
 
-    raw_reframed = series_to_supervised(
+    raw_reframed = _build_supervised_frame(
         raw_array,
         expected_sids,
         n_in=lookback,
         n_out=1,
         dropnan=True,
+        include_row_index=True,
     )
     n_samples = len(raw_reframed)
     if n_samples < min_samples:
         msg = f"supervised samples must contain at least {min_samples} rows, got {n_samples}"
         raise ValueError(msg)
 
-    positions = raw_reframed.index.to_numpy(dtype=np.intp)
+    row_pos = raw_reframed["_row_pos"]
     if val_ratio > 0.0:
         train_end_idx = max(1, min(round(train_ratio * n_samples), n_samples - 2))
         val_count = max(1, round(val_ratio * n_samples))
@@ -385,13 +464,13 @@ def prepare_forecast_split(
         train_end_idx = _compute_split_index(n_samples, train_ratio, subject="supervised samples")
         val_end_idx = train_end_idx
 
-    last_train_row = int(positions[train_end_idx - 1])
+    last_train_row = int(row_pos[train_end_idx - 1])
     scaler = ArcsinhScaler(min_scale=1.0, clip_non_negative=True).fit(
         raw_array[: last_train_row + 1]
     )
     scaled = scaler.transform(raw_array)
     reframed = series_to_supervised(scaled, expected_sids, n_in=lookback, n_out=1, dropnan=True)
-    values = reframed.to_numpy(dtype=np.float64)
+    values = np.asarray(reframed.to_numpy(order="c"), dtype=np.float64)
     n_features = len(expected_sids)
 
     def _slice_xy(chunk: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -404,11 +483,13 @@ def prepare_forecast_split(
 
     train_x, train_y = _slice_xy(values[:train_end_idx])
     test_x, test_y = _slice_xy(values[val_end_idx:])
-    test_index = dt_index.take(positions[val_end_idx:])
+    test_index = dt_series.gather(row_pos.slice(val_end_idx))
 
     if val_end_idx > train_end_idx:
         val_x, val_y = _slice_xy(values[train_end_idx:val_end_idx])
-        val_index: pd.DatetimeIndex | None = dt_index.take(positions[train_end_idx:val_end_idx])
+        val_index: pl.Series | None = dt_series.gather(
+            row_pos.slice(train_end_idx, val_end_idx - train_end_idx)
+        )
     else:
         val_x = None
         val_y = None

@@ -8,17 +8,21 @@ from datetime import datetime, timedelta
 from typing import Final
 
 import numpy as np
-import pandas as pd
+import polars as pl
 
+from smart_network_sensor._validation import (
+    POLARS_FREQ,
+    Frequency,
+    is_missing,
+    validate_alerts_frame,
+    validate_frequency,
+    validate_non_negative_float,
+    validate_positive_int,
+)
 from smart_network_sensor.anomalies import (
     AnomalyWindow,
-    _is_missing,
-    _iter_non_null_strings,
-    _top_k_by_frequency,
-    _validate_frequency,
-    _validate_positive_int,
+    _summarize_hosts_and_ports,
 )
-from smart_network_sensor.timeseries import Frequency
 
 EPISODE_COLUMNS: Final[tuple[str, ...]] = (
     "start_time",
@@ -53,17 +57,13 @@ _PRIORITY_SCORES: Final[dict[str, float]] = {
     "3": 0.30,
     "4": 0.10,
 }
-
-
-def _validate_non_negative_float(value: float, name: str) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value < 0.0
-    ):
-        msg = f"{name} must be a finite non-negative number, got {value!r}"
-        raise ValueError(msg)
+_FLOW_STRUCT: Final[pl.Struct] = pl.Struct(
+    {
+        "IPsrc": pl.String(),
+        "IPdst": pl.String(),
+        "Pdst": pl.String(),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -77,11 +77,11 @@ class RiskWeights:
     conformal_surprise: float = 0.10
 
     def __post_init__(self) -> None:
-        _validate_non_negative_float(self.variety_1h, "variety_1h")
-        _validate_non_negative_float(self.accumulation_1m, "accumulation_1m")
-        _validate_non_negative_float(self.rule_level, "rule_level")
-        _validate_non_negative_float(self.rarity_1d, "rarity_1d")
-        _validate_non_negative_float(self.conformal_surprise, "conformal_surprise")
+        validate_non_negative_float(self.variety_1h, "variety_1h")
+        validate_non_negative_float(self.accumulation_1m, "accumulation_1m")
+        validate_non_negative_float(self.rule_level, "rule_level")
+        validate_non_negative_float(self.rarity_1d, "rarity_1d")
+        validate_non_negative_float(self.conformal_surprise, "conformal_surprise")
         total = (
             self.variety_1h
             + self.accumulation_1m
@@ -131,19 +131,6 @@ class EpisodeSummary:
     most_targeted_machines: list[str]
 
 
-def _validate_alerts_for_correlation(alerts: pd.DataFrame) -> None:
-    if alerts.columns.has_duplicates:
-        msg = "alerts columns must be unique"
-        raise ValueError(msg)
-    missing = [col for col in _REQUIRED_CORRELATION_COLUMNS if col not in alerts.columns]
-    if missing:
-        msg = f"alerts is missing required columns: {', '.join(missing)}"
-        raise ValueError(msg)
-    if not alerts.empty and not pd.api.types.is_datetime64_any_dtype(alerts["Date"]):
-        msg = f"alerts['Date'] must have a datetime dtype, got {alerts['Date'].dtype}"
-        raise ValueError(msg)
-
-
 def _subnet24(ip: str) -> str:
     parts = ip.split(".")
     if len(parts) == 4:
@@ -163,48 +150,66 @@ def _port_class(port_str: str | None) -> str:
 
 
 def score_alert_risk(
-    alerts: pd.DataFrame,
+    alerts: pl.DataFrame,
     *,
-    sid_p_values: pd.DataFrame | None = None,
+    sid_p_values: pl.DataFrame | None = None,
     freq: Frequency = "h",
     weights: RiskWeights = _DEFAULT_RISK_WEIGHTS,
-) -> pd.Series:
+) -> pl.Series:
     """Compute continuous ``[0, 1]`` risk scores per alert using five causal RBA signals."""
-    _validate_frequency(freq)
-    _validate_alerts_for_correlation(alerts)
-    if alerts.empty:
-        return pd.Series(dtype=np.float64, index=alerts.index, name="risk_score")
+    validate_frequency(freq)
+    validate_alerts_frame(alerts, _REQUIRED_CORRELATION_COLUMNS)
+    if alerts.is_empty():
+        return pl.Series("risk_score", [], dtype=pl.Float64)
 
     w_var, w_acc, w_lvl, w_rar, w_conf = weights.normalized()
 
-    order = np.argsort(alerts["Date"].to_numpy(dtype="datetime64[ns]"), kind="mergesort")
-    sorted_df = alerts.iloc[order]
+    prep = (
+        alerts.lazy()
+        .with_row_index("_orig_idx")
+        .sort("Date", maintain_order=True)
+        .select(
+            pl.col("_orig_idx"),
+            pl.col("Date").dt.epoch("us").fill_null(0).alias("_us"),
+            pl.col("Date").dt.truncate(POLARS_FREQ[freq]).alias("_bucket"),
+            pl.col("SID").cast(pl.String).fill_null("").alias("_sid"),
+            pl.col("Priority").cast(pl.String).fill_null("4").alias("_prio"),
+            pl.col("IPsrc").cast(pl.String).fill_null("").alias("_src"),
+            pl.col("IPdst").cast(pl.String).fill_null("").alias("_dst"),
+        )
+        .collect()
+    )
 
-    ns_times = sorted_df["Date"].to_numpy(dtype="datetime64[ns]").astype(np.int64)
-    buckets = sorted_df["Date"].dt.floor(freq).tolist()
-    sids = [str(v) if not _is_missing(v) else "" for v in sorted_df["SID"]]
-    prios = [str(v) if not _is_missing(v) else "4" for v in sorted_df["Priority"]]
-    srcs = [str(v) if not _is_missing(v) else "" for v in sorted_df["IPsrc"]]
-    dsts = [str(v) if not _is_missing(v) else "" for v in sorted_df["IPdst"]]
+    order = prep["_orig_idx"].to_numpy().astype(np.intp)
+    us_times = prep["_us"].to_numpy()
+    buckets: list[datetime | None] = prep["_bucket"].to_list()
+    sids: list[str] = prep["_sid"].to_list()
+    prios: list[str] = prep["_prio"].to_list()
+    srcs: list[str] = prep["_src"].to_list()
+    dsts: list[str] = prep["_dst"].to_list()
 
-    pval_lookup: dict[tuple[pd.Timestamp, str], float] = {}
-    if sid_p_values is not None and not sid_p_values.empty:
-        p_idx = pd.DatetimeIndex(sid_p_values.index).tolist()
-        p_arr = sid_p_values.to_numpy(dtype=np.float64)
-        for col_i, col_name in enumerate(sid_p_values.columns):
-            sid_key = str(col_name)
-            for row_i, ts_key in enumerate(p_idx):
-                val = float(p_arr[row_i, col_i])
-                if math.isfinite(val):
-                    pval_lookup[(ts_key, sid_key)] = val
+    pval_lookup: dict[tuple[datetime, str], float] = {}
+    if sid_p_values is not None and not sid_p_values.is_empty():
+        p_dates: list[datetime] = sid_p_values["Date"].to_list()
+        p_sid_cols = [col for col in sid_p_values.columns if col != "Date"]
+        if p_sid_cols:
+            p_arr = np.asarray(
+                sid_p_values.select(pl.col(p_sid_cols).cast(pl.Float64)).to_numpy(order="c"),
+                dtype=np.float64,
+            )
+            for col_i, sid_key in enumerate(p_sid_cols):
+                for row_i, ts_key in enumerate(p_dates):
+                    val = float(p_arr[row_i, col_i])
+                    if math.isfinite(val):
+                        pval_lookup[(ts_key, sid_key)] = val
 
-    n_rows = len(sorted_df)
+    n_rows = len(prep)
     sorted_scores = np.zeros(n_rows, dtype=np.float64)
 
-    win_1m_ns = 60 * 1_000_000_000
-    win_1h_ns = 3600 * 1_000_000_000
-    inv_win_1m = 1.0 / float(win_1m_ns)
-    inv_win_1h = 1.0 / float(win_1h_ns)
+    win_1m_us = 60 * 1_000_000
+    win_1h_us = 3600 * 1_000_000
+    inv_win_1m = 1.0 / float(win_1m_us)
+    inv_win_1h = 1.0 / float(win_1h_us)
     left_1m = 0
     left_1h = 0
 
@@ -212,7 +217,7 @@ def score_alert_risk(
     host_1m_cnt: Counter[str] = Counter()
     host_1m_tsum: defaultdict[str, int] = defaultdict(int)
     host_sid_cnt: dict[str, dict[str, int]] = defaultdict(dict)
-    host_sid_last_ns: dict[str, dict[str, int]] = defaultdict(dict)
+    host_sid_last_us: dict[str, dict[str, int]] = defaultdict(dict)
 
     # Update bucket rarity only when moving to a new bucket so bursts do not invert rarity
     prior_bucket_total = 0
@@ -220,23 +225,23 @@ def score_alert_risk(
     current_bucket = buckets[0]
     current_bucket_sids: set[str] = set()
 
-    def _triangle_acc(ip: str, now_ns: int) -> float:
+    def _triangle_acc(ip: str, now_us: int) -> float:
         cnt = host_1m_cnt.get(ip, 0)
         if cnt <= 1:
             return 1.0
-        return max(1.0, float(cnt) - float(now_ns * cnt - host_1m_tsum[ip]) * inv_win_1m)
+        return max(1.0, float(cnt) - float(now_us * cnt - host_1m_tsum[ip]) * inv_win_1m)
 
-    def _triangle_variety(ip: str, now_ns: int) -> float:
-        last_map = host_sid_last_ns.get(ip)
+    def _triangle_variety(ip: str, now_us: int) -> float:
+        last_map = host_sid_last_us.get(ip)
         if not last_map or len(last_map) <= 1:
             return 1.0
         return max(
             1.0,
-            sum(max(0.0, 1.0 - float(now_ns - ts_k) * inv_win_1h) for ts_k in last_map.values()),
+            sum(max(0.0, 1.0 - float(now_us - ts_k) * inv_win_1h) for ts_k in last_map.values()),
         )
 
     for idx in range(n_rows):
-        t_ns = int(ns_times[idx])
+        t_us = int(us_times[idx])
         b_ts = buckets[idx]
         sid = sids[idx]
         src = srcs[idx]
@@ -252,8 +257,8 @@ def score_alert_risk(
             current_bucket_sids.add(sid)
 
         # Update 1-minute triangle-weighted host accumulation across involved IPs
-        while t_ns - int(ns_times[left_1m]) >= win_1m_ns:
-            old_t = int(ns_times[left_1m])
+        while t_us - int(us_times[left_1m]) >= win_1m_us:
+            old_t = int(us_times[left_1m])
             old_src = srcs[left_1m]
             old_dst = dsts[left_1m]
             if old_src:
@@ -266,13 +271,13 @@ def score_alert_risk(
 
         if src:
             host_1m_cnt[src] += 1
-            host_1m_tsum[src] += t_ns
+            host_1m_tsum[src] += t_us
         if dst and dst != src:
             host_1m_cnt[dst] += 1
-            host_1m_tsum[dst] += t_ns
+            host_1m_tsum[dst] += t_us
 
         # Update 1-hour triangle-weighted host rule variety across involved IPs
-        while t_ns - int(ns_times[left_1h]) >= win_1h_ns:
+        while t_us - int(us_times[left_1h]) >= win_1h_us:
             old_src = srcs[left_1h]
             old_dst = dsts[left_1h]
             old_sid = sids[left_1h]
@@ -281,14 +286,14 @@ def score_alert_risk(
                     s_map = host_sid_cnt[old_src]
                     if s_map[old_sid] <= 1:
                         del s_map[old_sid]
-                        host_sid_last_ns[old_src].pop(old_sid, None)
+                        host_sid_last_us[old_src].pop(old_sid, None)
                     else:
                         s_map[old_sid] -= 1
                 if old_dst and old_dst != old_src:
                     d_map = host_sid_cnt[old_dst]
                     if d_map[old_sid] <= 1:
                         del d_map[old_sid]
-                        host_sid_last_ns[old_dst].pop(old_sid, None)
+                        host_sid_last_us[old_dst].pop(old_sid, None)
                     else:
                         d_map[old_sid] -= 1
             left_1h += 1
@@ -297,23 +302,23 @@ def score_alert_risk(
             if src:
                 s_map = host_sid_cnt[src]
                 s_map[sid] = s_map.get(sid, 0) + 1
-                host_sid_last_ns[src][sid] = t_ns
+                host_sid_last_us[src][sid] = t_us
             if dst and dst != src:
                 d_map = host_sid_cnt[dst]
                 d_map[sid] = d_map.get(sid, 0) + 1
-                host_sid_last_ns[dst][sid] = t_ns
+                host_sid_last_us[dst][sid] = t_us
 
         # 1. Variety (1h triangle-weighted distinct SIDs on either involved host)
         v_eff = max(
-            _triangle_variety(src, t_ns) if src else 1.0,
-            _triangle_variety(dst, t_ns) if dst else 1.0,
+            _triangle_variety(src, t_us) if src else 1.0,
+            _triangle_variety(dst, t_us) if dst else 1.0,
         )
         s_var = 1.0 - 1.0 / (1.0 + 0.8 * max(0.0, v_eff - 1.0))
 
         # 2. Accumulation (1m triangle-weighted burst mass on either involved host)
         a_eff = max(
-            _triangle_acc(src, t_ns) if src else 1.0,
-            _triangle_acc(dst, t_ns) if dst else 1.0,
+            _triangle_acc(src, t_us) if src else 1.0,
+            _triangle_acc(dst, t_us) if dst else 1.0,
         )
         s_acc = 1.0 - 1.0 / (1.0 + math.log1p(max(0.0, a_eff - 1.0)))
 
@@ -327,7 +332,7 @@ def score_alert_risk(
             s_rar = 1.0 - (sid_prior_buckets[sid] / prior_bucket_total)
 
         # 5. Conformal forecast surprise (falls back to historical rarity for unmodeled rare SIDs)
-        pval = pval_lookup.get((b_ts, sid))
+        pval = pval_lookup.get((b_ts, sid)) if b_ts is not None else None
         s_conf = (1.0 - pval) if pval is not None else s_rar
 
         sorted_scores[idx] = (
@@ -336,7 +341,7 @@ def score_alert_risk(
 
     restored = np.empty(n_rows, dtype=np.float64)
     restored[order] = np.clip(sorted_scores, 0.0, 1.0)
-    return pd.Series(restored, index=alerts.index, name="risk_score")
+    return pl.Series("risk_score", restored, dtype=pl.Float64)
 
 
 def _build_entity_embedding(
@@ -379,106 +384,153 @@ def _cosine_distance(e1: dict[str, float], e2: dict[str, float]) -> float:
     return max(0.0, min(2.0, 1.0 - dot))
 
 
-def _empty_episodes() -> pd.DataFrame:
-    return pd.DataFrame(columns=list(EPISODE_COLUMNS))
+def _episode_schema(date_dtype: pl.DataType | None = None) -> dict[str, pl.DataType]:
+    resolved_date = date_dtype if isinstance(date_dtype, pl.Datetime) else pl.Datetime("us")
+    return {
+        "start_time": resolved_date,
+        "end_time": resolved_date,
+        "alert_count": pl.Int64(),
+        "priority1_count": pl.Int64(),
+        "max_risk": pl.Float64(),
+        "min_priority": pl.String(),
+        "sid_sequence": pl.List(pl.String()),
+        "descriptions": pl.List(pl.String()),
+        "flows": pl.List(_FLOW_STRUCT),
+        "Date": pl.List(resolved_date),
+        "IPsrc": pl.List(pl.String()),
+        "Psrc": pl.List(pl.String()),
+        "IPdst": pl.List(pl.String()),
+        "Pdst": pl.List(pl.String()),
+    }
+
+
+def _empty_episodes(date_dtype: pl.DataType | None = None) -> pl.DataFrame:
+    return pl.DataFrame(schema=_episode_schema(date_dtype))
 
 
 @dataclass
 class _FlowAtom:
     """Micro-cluster of identical (IPsrc, IPdst, Pdst, SID) alerts within delta seconds."""
 
-    start_ns: int
-    end_ns: int
+    start_us: int
+    end_us: int
     embedding: dict[str, float]
     row_indices: list[int]
 
 
 def correlate_episodes(
-    alerts: pd.DataFrame,
+    alerts: pl.DataFrame,
     *,
-    risk_scores: pd.Series | None = None,
+    risk_scores: pl.Series | None = None,
     anomalies: Mapping[str, Sequence[AnomalyWindow]] | None = None,
-    test_start: pd.Timestamp | datetime | None = None,
+    test_start: datetime | None = None,
     risk_threshold: float = 0.52,
     priority1_floor: float = 0.0,
     time_threshold: timedelta = timedelta(minutes=15),
     theta_seconds: float = 1350.0,
-) -> pd.DataFrame:
+) -> pl.DataFrame:
     """Correlate escalated alerts into multi-step attack episodes via Time-Cosine graphs."""
-    _validate_alerts_for_correlation(alerts)
-    _validate_non_negative_float(risk_threshold, "risk_threshold")
-    _validate_non_negative_float(priority1_floor, "priority1_floor")
-    _validate_non_negative_float(theta_seconds, "theta_seconds")
+    validate_alerts_frame(alerts, _REQUIRED_CORRELATION_COLUMNS)
+    validate_non_negative_float(risk_threshold, "risk_threshold")
+    validate_non_negative_float(priority1_floor, "priority1_floor")
+    validate_non_negative_float(theta_seconds, "theta_seconds")
     delta_sec = time_threshold.total_seconds()
     if delta_sec <= 0.0:
         msg = f"time_threshold must be > 0s, got {time_threshold!r}"
         raise ValueError(msg)
 
-    if alerts.empty:
-        return _empty_episodes()
+    date_dtype = alerts.schema["Date"]
+    if alerts.is_empty():
+        return _empty_episodes(date_dtype)
 
     scores = score_alert_risk(alerts) if risk_scores is None else risk_scores
     if len(scores) != len(alerts):
         msg = f"Length mismatch between alerts ({len(alerts)}) and risk_scores ({len(scores)})"
         raise ValueError(msg)
 
-    work = alerts.copy()
-    work["_risk"] = scores.to_numpy(dtype=np.float64)
+    work_lf = alerts.with_columns(scores.cast(pl.Float64).alias("_risk")).lazy()
     if test_start is not None:
-        work = work.loc[work["Date"] >= pd.Timestamp(test_start)]
-    if work.empty:
-        return _empty_episodes()
-
-    work = work.sort_values(by="Date", kind="mergesort").reset_index(drop=True)
+        work_lf = work_lf.filter(pl.col("Date") >= test_start)
+    work = work_lf.sort("Date", maintain_order=True).collect()
+    if work.is_empty():
+        return _empty_episodes(date_dtype)
 
     # Mark alerts belonging to a spiked SID inside its half-open [window.start, window.end) span
     in_sid_window = np.zeros(len(work), dtype=bool)
     if anomalies:
         dates_s = work["Date"]
-        sids_s = work["SID"].astype("string")
+        work_sids = work["SID"].cast(pl.String)
+        has_no_nulls = dates_s.null_count() == 0
         for anom_sid, windows in anomalies.items():
             sid_str = str(anom_sid)
             for win in windows:
-                if _is_missing(win.start) or _is_missing(win.end) or win.end <= win.start:
+                if is_missing(win.start) or is_missing(win.end) or win.end <= win.start:
                     continue
-                lo = int(dates_s.searchsorted(win.start, side="left"))
-                hi = int(dates_s.searchsorted(win.end, side="left"))
-                if lo < hi:
-                    slice_sids = sids_s.iloc[lo:hi].to_numpy()
-                    in_sid_window[lo:hi] |= slice_sids == sid_str
+                if has_no_nulls:
+                    lo = int(dates_s.search_sorted(win.start, side="left"))
+                    hi = int(dates_s.search_sorted(win.end, side="left"))
+                    if lo < hi:
+                        in_sid_window[lo:hi] |= (
+                            work_sids.slice(lo, hi - lo).eq(sid_str).fill_null(False).to_numpy()
+                        )
+                else:
+                    matched = (
+                        ((dates_s >= win.start) & (dates_s < win.end) & (work_sids == sid_str))
+                        .fill_null(False)
+                        .to_numpy()
+                    )
+                    in_sid_window |= matched
 
-    risk_arr = work["_risk"].to_numpy(dtype=np.float64)
-    prio_is_1 = work["Priority"].astype("string").to_numpy() == "1"
-    escalated_mask = (
-        (risk_arr >= risk_threshold) | in_sid_window | (prio_is_1 & (risk_arr >= priority1_floor))
+    esc = work.filter(
+        (pl.col("_risk") >= risk_threshold)
+        | pl.Series("_in_win", in_sid_window)
+        | (
+            (pl.col("Priority").cast(pl.String) == "1").fill_null(False)
+            & (pl.col("_risk") >= priority1_floor)
+        )
     )
-    if not bool(escalated_mask.any()):
-        return _empty_episodes()
+    if esc.is_empty():
+        return _empty_episodes(date_dtype)
 
-    esc = work.loc[escalated_mask].reset_index(drop=True)
-    n_esc = len(esc)
-    ns_arr = esc["Date"].to_numpy(dtype="datetime64[ns]").astype(np.int64)
-    delta_ns = int(delta_sec * 1_000_000_000)
+    cls_expr = (
+        pl.col("Classification").cast(pl.String).fill_null("")
+        if "Classification" in esc.columns
+        else pl.lit("", dtype=pl.String)
+    )
+    esc_prep = esc.select(
+        pl.col("Date"),
+        pl.col("Date").dt.epoch("us").fill_null(0).alias("_us"),
+        pl.col("SID").cast(pl.String).fill_null("").alias("_sid"),
+        cls_expr.alias("_cls"),
+        pl.col("Description").cast(pl.String).alias("_desc"),
+        pl.col("Priority").cast(pl.String).alias("_prio"),
+        pl.col("IPsrc").cast(pl.String).fill_null("").alias("_src"),
+        pl.col("Psrc").cast(pl.String).alias("_psrc"),
+        pl.col("IPdst").cast(pl.String).fill_null("").alias("_dst"),
+        pl.col("Pdst").cast(pl.String).alias("_pdst"),
+        pl.col("_risk"),
+    )
 
-    sids_list = [str(v) if not _is_missing(v) else "" for v in esc["SID"]]
-    cls_list = [
-        str(v) if ("Classification" in esc.columns and not _is_missing(v)) else ""
-        for v in (esc["Classification"] if "Classification" in esc.columns else [None] * n_esc)
-    ]
-    srcs_list = [str(v) if not _is_missing(v) else "" for v in esc["IPsrc"]]
-    dsts_list = [str(v) if not _is_missing(v) else "" for v in esc["IPdst"]]
-    pdsts_list = [str(v) if not _is_missing(v) else None for v in esc["Pdst"]]
+    n_esc = len(esc_prep)
+    us_arr = esc_prep["_us"].to_numpy()
+    delta_us = int(delta_sec * 1_000_000)
 
-    # Step 1: Coalesce identical (IPsrc, IPdst, Pdst, SID) micro-bursts within delta_ns
+    sids_list: list[str] = esc_prep["_sid"].to_list()
+    cls_list: list[str] = esc_prep["_cls"].to_list()
+    srcs_list: list[str] = esc_prep["_src"].to_list()
+    dsts_list: list[str] = esc_prep["_dst"].to_list()
+    pdsts_list: list[str | None] = esc_prep["_pdst"].to_list()
+
+    # Step 1: Coalesce identical (IPsrc, IPdst, Pdst, SID) micro-bursts within delta_us
     atoms: list[_FlowAtom] = []
     last_atom_by_key: dict[tuple[str, str, str | None, str], int] = {}
 
     for idx in range(n_esc):
-        t_ns = int(ns_arr[idx])
+        t_us = int(us_arr[idx])
         key = (srcs_list[idx], dsts_list[idx], pdsts_list[idx], sids_list[idx])
         atom_idx = last_atom_by_key.get(key)
-        if atom_idx is not None and t_ns - atoms[atom_idx].end_ns < delta_ns:
-            atoms[atom_idx].end_ns = t_ns
+        if atom_idx is not None and t_us - atoms[atom_idx].end_us < delta_us:
+            atoms[atom_idx].end_us = t_us
             atoms[atom_idx].row_indices.append(idx)
         else:
             emb = _build_entity_embedding(
@@ -488,7 +540,7 @@ def correlate_episodes(
                 sids_list[idx],
                 cls_list[idx],
             )
-            atoms.append(_FlowAtom(start_ns=t_ns, end_ns=t_ns, embedding=emb, row_indices=[idx]))
+            atoms.append(_FlowAtom(start_us=t_us, end_us=t_us, embedding=emb, row_indices=[idx]))
             last_atom_by_key[key] = len(atoms) - 1
 
     # Step 2: AlertBERT Time-Cosine graph connected components over atoms
@@ -512,11 +564,11 @@ def correlate_episodes(
     left_atom = 0
     for i in range(n_atoms):
         ai = atoms[i]
-        while left_atom < i and ai.start_ns - atoms[left_atom].end_ns >= delta_ns:
+        while left_atom < i and ai.start_us - atoms[left_atom].end_us >= delta_us:
             left_atom += 1
         for j in range(left_atom, i):
             aj = atoms[j]
-            time_gap_sec = max(0.0, (ai.start_ns - aj.end_ns) / 1_000_000_000.0)
+            time_gap_sec = max(0.0, (ai.start_us - aj.end_us) / 1_000_000.0)
             if time_gap_sec >= delta_sec:
                 continue
             cos_dist = _cosine_distance(ai.embedding, aj.embedding)
@@ -527,19 +579,20 @@ def correlate_episodes(
     for atom_idx, atom in enumerate(atoms):
         comp_rows[_find(atom_idx)].extend(atom.row_indices)
 
-    dates_col = esc["Date"].tolist()
-    desc_col = esc["Description"].tolist()
-    prio_col = esc["Priority"].tolist()
-    psrc_col = esc["Psrc"].tolist()
-    esc_risk = esc["_risk"].to_numpy(dtype=np.float64)
+    dates_col: list[datetime | None] = esc_prep["Date"].to_list()
+    desc_col: list[str | None] = esc_prep["_desc"].to_list()
+    prio_col: list[str | None] = esc_prep["_prio"].to_list()
+    psrc_col: list[str | None] = esc_prep["_psrc"].to_list()
+    esc_risk = np.asarray(esc_prep["_risk"].to_numpy(), dtype=np.float64)
 
-    records: list[dict[str, object]] = []
+    cols: dict[str, list[object]] = {col: [] for col in EPISODE_COLUMNS}
     for member_indices in comp_rows.values():
         member_indices.sort()
         sid_seq: list[str] = []
         desc_seq: list[str] = []
+        desc_seen: set[str] = set()
         flows: set[tuple[str, str, str | None]] = set()
-        date_set: set[object] = set()
+        date_set: set[datetime] = set()
         ip_srcs: set[str] = set()
         p_srcs: set[str] = set()
         ip_dsts: set[str] = set()
@@ -552,25 +605,22 @@ def correlate_episodes(
             if sid_val and (not sid_seq or sid_seq[-1] != sid_val):
                 sid_seq.append(sid_val)
             d_val = desc_col[r_idx]
-            if not _is_missing(d_val):
-                d_str = str(d_val)
-                if d_str not in desc_seq:
-                    desc_seq.append(d_str)
+            if d_val is not None and d_val not in desc_seen:
+                desc_seen.add(d_val)
+                desc_seq.append(d_val)
             p_val = prio_col[r_idx]
-            if not _is_missing(p_val):
-                p_str = str(p_val)
-                if p_str == "1":
+            if p_val is not None:
+                if p_val == "1":
                     p1_count += 1
-                if p_str.isdigit():
-                    priorities.append(int(p_str))
+                if p_val.isdigit():
+                    priorities.append(int(p_val))
 
             ts_val = dates_col[r_idx]
-            if not _is_missing(ts_val):
+            if ts_val is not None:
                 date_set.add(ts_val)
             src_val = srcs_list[r_idx]
             dst_val = dsts_list[r_idx]
-            ps_raw = psrc_col[r_idx]
-            ps_str = str(ps_raw) if not _is_missing(ps_raw) else None
+            ps_str = psrc_col[r_idx]
             pd_str = pdsts_list[r_idx]
 
             if src_val:
@@ -586,49 +636,48 @@ def correlate_episodes(
 
         min_prio = str(min(priorities)) if priorities else "4"
         max_r = float(esc_risk[member_indices].max())
-        records.append(
-            {
-                "start_time": dates_col[member_indices[0]],
-                "end_time": dates_col[member_indices[-1]],
-                "alert_count": len(member_indices),
-                "priority1_count": p1_count,
-                "max_risk": max_r,
-                "min_priority": min_prio,
-                "sid_sequence": tuple(sid_seq),
-                "descriptions": tuple(desc_seq),
-                "flows": frozenset(flows),
-                "Date": frozenset(date_set),
-                "IPsrc": frozenset(ip_srcs),
-                "Psrc": frozenset(p_srcs),
-                "IPdst": frozenset(ip_dsts),
-                "Pdst": frozenset(p_dsts),
-            }
-        )
+        sorted_flows = [
+            {"IPsrc": s, "IPdst": d, "Pdst": p}
+            for s, d, p in sorted(flows, key=lambda f: (f[0], f[1], "" if f[2] is None else f[2]))
+        ]
+        cols["start_time"].append(dates_col[member_indices[0]])
+        cols["end_time"].append(dates_col[member_indices[-1]])
+        cols["alert_count"].append(len(member_indices))
+        cols["priority1_count"].append(p1_count)
+        cols["max_risk"].append(max_r)
+        cols["min_priority"].append(min_prio)
+        cols["sid_sequence"].append(sid_seq)
+        cols["descriptions"].append(desc_seq)
+        cols["flows"].append(sorted_flows)
+        cols["Date"].append(sorted(date_set))
+        cols["IPsrc"].append(sorted(ip_srcs))
+        cols["Psrc"].append(sorted(p_srcs))
+        cols["IPdst"].append(sorted(ip_dsts))
+        cols["Pdst"].append(sorted(p_dsts))
 
-    episodes_df = pd.DataFrame(records, columns=list(EPISODE_COLUMNS))
-    return episodes_df.sort_values(
-        by=["max_risk", "alert_count", "start_time"],
-        ascending=[False, False, True],
-        kind="mergesort",
-    ).reset_index(drop=True)
+    return pl.DataFrame(cols, schema=_episode_schema(date_dtype)).sort(
+        ["max_risk", "alert_count", "start_time"],
+        descending=[True, True, False],
+        maintain_order=True,
+    )
 
 
 def summarize_episodes(
-    raw_alerts: pd.DataFrame,
-    episodes: pd.DataFrame,
+    raw_alerts: pl.DataFrame,
+    episodes: pl.DataFrame,
     *,
-    test_start: pd.Timestamp | datetime | None = None,
+    test_start: datetime | None = None,
     top_k: int = 5,
 ) -> EpisodeSummary:
     """Summarize episode compression ratio, exact Priority-1 recall, and top hosts."""
-    _validate_positive_int(top_k, "top_k")
+    validate_positive_int(top_k, "top_k")
 
-    if raw_alerts.empty:
+    if raw_alerts.is_empty():
         test_slice = raw_alerts
     elif test_start is not None:
-        test_slice = raw_alerts.loc[raw_alerts["Date"] >= pd.Timestamp(test_start)]
+        test_slice = raw_alerts.filter(pl.col("Date") >= test_start)
     else:
-        test_slice = raw_alerts.iloc[len(raw_alerts) // 2 :]
+        test_slice = raw_alerts.slice(len(raw_alerts) // 2)
 
     raw_test_alerts = len(test_slice)
     episode_count = len(episodes)
@@ -642,8 +691,8 @@ def summarize_episodes(
     )
 
     p1_total = (
-        int((test_slice["Priority"].astype("string") == "1").sum())
-        if not test_slice.empty and "Priority" in test_slice.columns
+        int((test_slice["Priority"].cast(pl.String) == "1").sum())
+        if not test_slice.is_empty() and "Priority" in test_slice.columns
         else 0
     )
     p1_retained = (
@@ -668,14 +717,9 @@ def summarize_episodes(
             most_targeted_machines=[],
         )
 
-    ip_src_counts = Counter(_iter_non_null_strings(episodes["IPsrc"]))
-    ip_dst_counts = Counter(_iter_non_null_strings(episodes["IPdst"]))
-    spotted_machines = len(ip_src_counts.keys() | ip_dst_counts.keys())
-    spotted_ports = len(
-        {
-            *_iter_non_null_strings(episodes["Psrc"]),
-            *_iter_non_null_strings(episodes["Pdst"]),
-        }
+    spotted_machines, spotted_ports, most_aggressive, most_targeted = _summarize_hosts_and_ports(
+        episodes,
+        top_k,
     )
 
     return EpisodeSummary(
@@ -688,6 +732,6 @@ def summarize_episodes(
         priority1_recall=p1_recall,
         spotted_machines=spotted_machines,
         spotted_ports=spotted_ports,
-        most_aggressive_machines=_top_k_by_frequency(ip_src_counts, top_k),
-        most_targeted_machines=_top_k_by_frequency(ip_dst_counts, top_k),
+        most_aggressive_machines=most_aggressive,
+        most_targeted_machines=most_targeted,
     )

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
-import pandas as pd
+import polars as pl
 
 ALERT_COLUMNS: Final[tuple[str, ...]] = (
     "Date",
@@ -22,6 +22,20 @@ ALERT_COLUMNS: Final[tuple[str, ...]] = (
     "IPdst",
     "Pdst",
 )
+
+_ALERT_SCHEMA: Final[dict[str, pl.DataType]] = {
+    "Date": pl.Datetime("us"),
+    "GID": pl.String(),
+    "SID": pl.String(),
+    "Rev": pl.String(),
+    "Description": pl.String(),
+    "Classification": pl.String(),
+    "Priority": pl.String(),
+    "IPsrc": pl.String(),
+    "Psrc": pl.String(),
+    "IPdst": pl.String(),
+    "Pdst": pl.String(),
+}
 
 type _AlertRow = tuple[
     datetime,
@@ -132,15 +146,12 @@ def _build_alerts_dataframe(
     source_path: Path,
     *,
     label: str = "Snort",
-) -> pd.DataFrame:
+) -> pl.DataFrame:
     if not rows:
         msg = f"No valid {label} alerts found in {source_path}"
         raise ValueError(msg)
-    return (
-        pd.DataFrame(rows, columns=list(ALERT_COLUMNS))
-        .sort_values(by="Date", kind="mergesort")
-        .reset_index(drop=True)
-    )
+    columns = dict(zip(ALERT_COLUMNS, zip(*rows, strict=True), strict=True))
+    return pl.DataFrame(columns, schema=_ALERT_SCHEMA).sort("Date", maintain_order=True)
 
 
 def _parse_iso_or_numeric_date(
@@ -196,7 +207,7 @@ def _extract_row(matched: re.Match[str], parsed_date: datetime) -> _AlertRow:
     )
 
 
-def parse_sotm34(path: Path | str, *, default_year: int = 2005) -> pd.DataFrame:
+def parse_sotm34(path: Path | str, *, default_year: int = 2005) -> pl.DataFrame:
     """Parse syslog-prefixed Snort alerts from Scan of the Month 34."""
     _validate_year(default_year)
     file_path = Path(path)
@@ -215,7 +226,7 @@ def parse_sotm34(path: Path | str, *, default_year: int = 2005) -> pd.DataFrame:
     return _build_alerts_dataframe(rows, file_path)
 
 
-def parse_threatglass(path: Path | str, *, default_year: int = 2020) -> pd.DataFrame:
+def parse_threatglass(path: Path | str, *, default_year: int = 2020) -> pl.DataFrame:
     """Parse fast-alert Snort logs from the Threatglass dataset.
 
     Defaults to a leap year (2020) because the Threatglass capture includes Feb 29.
@@ -237,7 +248,7 @@ def parse_threatglass(path: Path | str, *, default_year: int = 2020) -> pd.DataF
     return _build_alerts_dataframe(rows, file_path)
 
 
-def parse_usma_cdx(path: Path | str, *, default_year: int = 2009) -> pd.DataFrame:
+def parse_usma_cdx(path: Path | str, *, default_year: int = 2009) -> pl.DataFrame:
     """Parse multi-line Snort full-alert blocks from the USMA CDX NSA capture."""
     _validate_year(default_year)
     file_path = Path(path)
@@ -270,7 +281,7 @@ def _iter_jsonl_dicts(file_path: Path) -> Iterator[dict[str, Any]]:
                 yield payload
 
 
-def parse_suricata_eve(path: Path | str) -> pd.DataFrame:
+def parse_suricata_eve(path: Path | str) -> pl.DataFrame:
     """Parse Suricata EVE JSON-Lines alert records into normalized UTC timestamps."""
     file_path = Path(path)
     rows: list[_AlertRow] = []
@@ -316,7 +327,7 @@ def parse_suricata_eve(path: Path | str) -> pd.DataFrame:
     return _build_alerts_dataframe(rows, file_path, label="Suricata EVE")
 
 
-def parse_snort3_json(path: Path | str, *, default_year: int = 2026) -> pd.DataFrame:
+def parse_snort3_json(path: Path | str, *, default_year: int = 2026) -> pl.DataFrame:
     """Parse Snort 3 ``alert_json`` JSON-Lines records into normalized alerts."""
     _validate_year(default_year)
     file_path = Path(path)

@@ -90,7 +90,7 @@ just hooks       # Run all prek hooks across tracked files
 - [prek](https://prek.j178.dev/): Git hook runner for pre-commit, pre-push, and CI checks.
 - [PyTorch](https://pytorch.org/): Huber-quantile and LSTM alert forecasters.
 - [JupyterLab](https://jupyter.org/) & [Jupytext](https://jupytext.readthedocs.io/): Notebooks paired with `py:percent` scripts.
-- [Pandas](https://pandas.pydata.org/), [NumPy](https://numpy.org/), [scikit-learn](https://scikit-learn.org/), & [Matplotlib](https://matplotlib.org/): Data processing, scaling/metrics, and visualization.
+- [Polars](https://pola.rs/), [NumPy](https://numpy.org/), [scikit-learn](https://scikit-learn.org/), & [Matplotlib](https://matplotlib.org/): Data processing, scaling/metrics, and plotting.
 
 ## 📃 License
 
