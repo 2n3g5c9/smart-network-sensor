@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-import pandas as pd
+import polars as pl
 import pytest
 
 from smart_network_sensor.anomalies import AnomalyWindow
@@ -75,15 +75,17 @@ def test_score_alert_risk_prevents_burst_rarity_inversion_and_rewards_variety() 
             )
         )
 
-    alerts = pd.DataFrame(rows)
+    alerts = pl.DataFrame(rows)
     scores = score_alert_risk(alerts, freq="h", weights=RiskWeights())
 
     assert len(scores) == len(alerts)
     assert ((scores >= 0.0) & (scores <= 1.0)).all()
 
-    chronic_tail_score = float(scores.iloc[47])
-    attack_burst_mean = float(scores.iloc[48:].mean())
-    rare_p1_last = float(scores.iloc[-1])
+    chronic_tail_score = float(scores[47])
+    burst_mean_raw = scores.slice(48).mean()
+    assert isinstance(burst_mean_raw, float)
+    attack_burst_mean = burst_mean_raw
+    rare_p1_last = float(scores[-1])
 
     assert attack_burst_mean > chronic_tail_score + 0.35
     assert rare_p1_last > 0.75
@@ -93,7 +95,7 @@ def test_correlate_episodes_separates_simultaneous_attacks_links_pivots_and_keep
     None
 ):
     t_win = datetime(2026, 5, 2, 12, 0, 0)
-    alerts = pd.DataFrame(
+    alerts = pl.DataFrame(
         [
             # Campaign 1 on exact window boundary 12:00:00: 198.51.100.7 -> 10.1.1.10 (Initial)
             # followed by lateral pivot 10.1.1.10 -> 10.1.1.20!
@@ -142,35 +144,31 @@ def test_correlate_episodes_separates_simultaneous_attacks_links_pivots_and_keep
     )
 
     risk = score_alert_risk(alerts, freq="h")
-    anomalies = {
-        "5001": [
-            AnomalyWindow(start=pd.Timestamp(t_win), end=pd.Timestamp(t_win + timedelta(hours=1)))
-        ]
-    }
+    anomalies = {"5001": [AnomalyWindow(start=t_win, end=t_win + timedelta(hours=1))]}
     episodes = correlate_episodes(
         alerts,
         risk_scores=risk,
         anomalies=anomalies,
-        test_start=pd.Timestamp(t_win),
+        test_start=t_win,
         risk_threshold=0.65,
     )
 
     assert tuple(episodes.columns) == EPISODE_COLUMNS
     assert len(episodes) == 2  # Campaign 1 (2-step pivot) and Campaign 2 separated cleanly!
 
-    camp1 = episodes.iloc[0]
+    camp1 = episodes.row(0, named=True)
     assert camp1["alert_count"] == 2
-    assert camp1["sid_sequence"] == ("5001", "5002")
-    assert ("198.51.100.7", "10.1.1.10", "80") in camp1["flows"]
-    assert ("10.1.1.10", "10.1.1.20", "445") in camp1["flows"]
-    assert camp1["IPsrc"] == frozenset({"198.51.100.7", "10.1.1.10"})
+    assert camp1["sid_sequence"] == ["5001", "5002"]
+    assert {"IPsrc": "198.51.100.7", "IPdst": "10.1.1.10", "Pdst": "80"} in camp1["flows"]
+    assert {"IPsrc": "10.1.1.10", "IPdst": "10.1.1.20", "Pdst": "445"} in camp1["flows"]
+    assert set(camp1["IPsrc"]) == {"198.51.100.7", "10.1.1.10"}
 
-    camp2 = episodes.iloc[1]
+    camp2 = episodes.row(1, named=True)
     assert camp2["alert_count"] == 1
-    assert camp2["IPsrc"] == frozenset({"203.0.113.99"})
-    assert camp2["IPdst"] == frozenset({"172.20.5.8"})
+    assert camp2["IPsrc"] == ["203.0.113.99"]
+    assert camp2["IPdst"] == ["172.20.5.8"]
 
-    ep_summary = summarize_episodes(alerts, episodes, test_start=pd.Timestamp(t_win))
+    ep_summary = summarize_episodes(alerts, episodes, test_start=t_win)
     assert isinstance(ep_summary, EpisodeSummary)
     assert ep_summary.raw_test_alerts == 4
     assert ep_summary.episode_count == 2
@@ -192,9 +190,9 @@ def test_risk_weights_validation() -> None:
         )
 
 
-def test_correlation_unsorted_index_conformal_surprise_and_edge_cases() -> None:
+def test_correlation_unsorted_rows_conformal_surprise_and_edge_cases() -> None:
     t0 = datetime(2026, 6, 1, 10, 0, 0)
-    alerts = pd.DataFrame(
+    alerts = pl.DataFrame(
         [
             _alert(
                 t0 + timedelta(minutes=10),
@@ -205,23 +203,23 @@ def test_correlation_unsorted_index_conformal_surprise_and_edge_cases() -> None:
                 dst="10.0.0.9",
             ),
             _alert(t0, sid="101", desc="First", prio="2", src="10.0.0.1", dst="10.0.0.9"),
-        ],
-        index=[42, 7],
+        ]
     )
-    sid_p = pd.DataFrame({"101": [0.001]}, index=pd.DatetimeIndex([pd.Timestamp(t0)]))
+    sid_p = pl.DataFrame({"Date": [t0], "101": [0.001]})
     scores = score_alert_risk(alerts, sid_p_values=sid_p, freq="h")
     baseline = score_alert_risk(alerts, freq="h")
-    assert list(scores.index) == [42, 7]
-    assert float(scores.loc[7]) > float(baseline.loc[7]) + 0.04
+    assert len(scores) == 2
+    # Row 1 corresponds to t0 (preserved in original input row order)
+    assert float(scores[1]) > float(baseline[1]) + 0.04
 
-    empty_alerts = alerts.iloc[0:0]
+    empty_alerts = alerts.head(0)
     empty_scores = score_alert_risk(empty_alerts)
-    assert empty_scores.empty
+    assert empty_scores.is_empty()
     empty_ep = correlate_episodes(empty_alerts)
     assert tuple(empty_ep.columns) == EPISODE_COLUMNS
-    assert empty_ep.empty
+    assert empty_ep.is_empty()
 
-    zero_summary = summarize_episodes(alerts, empty_ep, test_start=pd.Timestamp(t0))
+    zero_summary = summarize_episodes(alerts, empty_ep, test_start=t0)
     assert zero_summary.raw_test_alerts == 2
     assert zero_summary.episode_count == 0
     assert zero_summary.compression_ratio == pytest.approx(100.0)
@@ -229,6 +227,6 @@ def test_correlation_unsorted_index_conformal_surprise_and_edge_cases() -> None:
     with pytest.raises(ValueError, match="time_threshold"):
         correlate_episodes(alerts, time_threshold=timedelta(seconds=0))
     with pytest.raises(ValueError, match="Length mismatch"):
-        correlate_episodes(alerts, risk_scores=scores.iloc[:1])
+        correlate_episodes(alerts, risk_scores=scores.head(1))
     with pytest.raises(ValueError, match="missing required columns"):
-        score_alert_risk(pd.DataFrame({"Date": [t0]}))
+        score_alert_risk(pl.DataFrame({"Date": [t0]}))

@@ -14,6 +14,13 @@ from numpy.typing import NDArray
 from sklearn.metrics import root_mean_squared_error
 from torch import nn
 
+from smart_network_sensor._validation import (
+    validate_non_negative_float,
+    validate_positive_float,
+    validate_positive_int,
+    validate_probability,
+)
+
 _MIN_TORCH_SEED: Final[int] = -(2**63)
 _MAX_TORCH_SEED: Final[int] = 2**64 - 1
 _FLOAT32_MAX: Final[float] = float(np.finfo(np.float32).max)
@@ -21,34 +28,6 @@ _FLOAT32_MAX: Final[float] = float(np.finfo(np.float32).max)
 
 class _InverseTransformable(Protocol):
     def inverse_transform(self, values: Any) -> Any: ...
-
-
-def _validate_positive_int(value: int, name: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        msg = f"{name} must be an integer >= 1, got {value!r}"
-        raise ValueError(msg)
-
-
-def _validate_positive_float(value: float, name: str) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value <= 0.0
-    ):
-        msg = f"{name} must be a finite number > 0, got {value!r}"
-        raise ValueError(msg)
-
-
-def _validate_non_negative_float(value: float, name: str) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value < 0.0
-    ):
-        msg = f"{name} must be a finite number >= 0, got {value!r}"
-        raise ValueError(msg)
 
 
 def _validate_seed(seed: int) -> None:
@@ -84,14 +63,7 @@ def _validate_quantiles(quantiles: Sequence[float]) -> tuple[tuple[float, ...], 
 
     parsed: list[float] = []
     for raw_q in quantiles:
-        if (
-            isinstance(raw_q, bool)
-            or not isinstance(raw_q, int | float)
-            or not math.isfinite(raw_q)
-            or not 0.0 < float(raw_q) < 1.0
-        ):
-            msg = f"quantiles values must lie strictly in (0, 1), got {raw_q!r}"
-            raise ValueError(msg)
+        validate_probability(raw_q, "quantiles values")
         parsed.append(float(raw_q))
 
     for prev, curr in itertools.pairwise(parsed):
@@ -112,8 +84,8 @@ class LSTMForecaster(nn.Module):
 
     def __init__(self, n_features: int, neurons: int = 50) -> None:
         super().__init__()
-        _validate_positive_int(n_features, "n_features")
-        _validate_positive_int(neurons, "neurons")
+        validate_positive_int(n_features, "n_features")
+        validate_positive_int(neurons, "neurons")
         self.lstm = nn.LSTM(input_size=n_features, hidden_size=neurons, batch_first=True)
         self.head = nn.Linear(neurons, n_features)
 
@@ -137,7 +109,7 @@ class QuantileForecaster(nn.Module):
         quantiles: Sequence[float] = (0.5, 0.9, 0.99),
     ) -> None:
         super().__init__()
-        _validate_positive_int(seq_len, "seq_len")
+        validate_positive_int(seq_len, "seq_len")
         validated_q, median_idx = _validate_quantiles(quantiles)
         self.seq_len = seq_len
         self.quantiles: tuple[float, ...] = validated_q
@@ -167,12 +139,12 @@ class TrainingConfig:
     device: str | None = None
 
     def __post_init__(self) -> None:
-        _validate_positive_int(self.max_epochs, "max_epochs")
-        _validate_positive_int(self.neurons, "neurons")
-        _validate_positive_int(self.batch_size, "batch_size")
-        _validate_positive_float(self.learning_rate, "learning_rate")
-        _validate_positive_int(self.patience, "patience")
-        _validate_non_negative_float(self.min_delta, "min_delta")
+        validate_positive_int(self.max_epochs, "max_epochs")
+        validate_positive_int(self.neurons, "neurons")
+        validate_positive_int(self.batch_size, "batch_size")
+        validate_positive_float(self.learning_rate, "learning_rate")
+        validate_positive_int(self.patience, "patience")
+        validate_non_negative_float(self.min_delta, "min_delta")
         _validate_seed(self.seed)
         _validate_device(self.device)
 
@@ -195,13 +167,13 @@ class QuantileTrainingConfig:
     def __post_init__(self) -> None:
         validated_q, _ = _validate_quantiles(self.quantiles)
         object.__setattr__(self, "quantiles", validated_q)
-        _validate_positive_int(self.max_epochs, "max_epochs")
-        _validate_positive_int(self.batch_size, "batch_size")
-        _validate_positive_float(self.learning_rate, "learning_rate")
-        _validate_non_negative_float(self.weight_decay, "weight_decay")
-        _validate_positive_float(self.huber_delta, "huber_delta")
-        _validate_positive_int(self.patience, "patience")
-        _validate_non_negative_float(self.min_delta, "min_delta")
+        validate_positive_int(self.max_epochs, "max_epochs")
+        validate_positive_int(self.batch_size, "batch_size")
+        validate_positive_float(self.learning_rate, "learning_rate")
+        validate_non_negative_float(self.weight_decay, "weight_decay")
+        validate_positive_float(self.huber_delta, "huber_delta")
+        validate_positive_int(self.patience, "patience")
+        validate_non_negative_float(self.min_delta, "min_delta")
         _validate_seed(self.seed)
         _validate_device(self.device)
 
