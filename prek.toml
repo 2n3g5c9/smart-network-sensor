@@ -4,7 +4,8 @@ default_stages = ["pre-commit"]
 [[repos]]
 repo = "builtin"
 hooks = [
-    { id = "check-added-large-files", args = ["--maxkb=2048"], exclude = "^data/" },
+    { id = "check-added-large-files", name = "check large files (non-notebooks)", args = ["--maxkb=500"], exclude = "^(data/|notebooks/.*\\.ipynb$)" },
+    { id = "check-added-large-files", alias = "check-large-notebooks", name = "check large notebooks", args = ["--maxkb=5120"], files = "^notebooks/.*\\.ipynb$" },
     { id = "check-case-conflict" },
     { id = "check-illegal-windows-names" },
     { id = "check-json", types_or = ["json", "jupyter"] },
@@ -18,7 +19,7 @@ hooks = [
     { id = "fix-byte-order-marker", exclude = "^(data/|img/)" },
     { id = "forbid-new-submodules" },
     { id = "mixed-line-ending", args = ["--fix=lf"], exclude = "^(data/|img/)" },
-    { id = "trailing-whitespace", exclude = "^(data/|notebooks/.*\\.ipynb$|img/)" },
+    { id = "trailing-whitespace", args = ["--markdown-linebreak-ext=md"], exclude = "^(data/|notebooks/.*\\.ipynb$|img/)" },
 ]
 
 [[repos]]
@@ -85,5 +86,13 @@ id = "pytest"
 name = "pytest (pre-push)"
 language = "system"
 entry = "uv run --locked pytest -W error -q"
+stages = ["pre-push"]
+pass_filenames = false
+
+[[repos.hooks]]
+id = "uv-audit"
+name = "uv dependency audit"
+language = "system"
+entry = "uv audit --locked --preview-features audit-command"
 stages = ["pre-push"]
 pass_filenames = false

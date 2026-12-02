@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.jpg binary
+*.png binary
+data/* -text
+
+# Collapse noisy .ipynb JSON/base64 diffs in GitHub PRs and Linguist stats
+notebooks/*.ipynb linguist-generated=true

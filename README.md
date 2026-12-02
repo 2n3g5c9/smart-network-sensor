@@ -34,57 +34,53 @@ NIDS sensors can generate a tremendous number of alerts (most often false positi
 
 ### Prerequisites
 
-Install **[uv](https://docs.astral.sh/uv/)**, which installs **Python 3.15** from `.python-version` and manages the project environment and lockfile.
+Install **[uv](https://docs.astral.sh/uv/)** (installs **Python 3.15** from `.python-version`) and optionally **[just](https://github.com/casey/just)**.
 
 ### Installation
 
-Clone the repository and sync dependencies:
+Clone the repository, sync dependencies, and install Git hooks:
 
 ```bash
 git clone https://github.com/2n3g5c9/smart-network-sensor && cd smart-network-sensor
-uv sync
+just setup
+# or without just:
+uv sync --locked && uv run prek install
 ```
 
 ### How to use
 
-Launch **JupyterLab** (or classic **Jupyter Notebook**):
+Launch **JupyterLab** (configured via [`.jupyter/`](./.jupyter)):
 
 ```bash
-uv run jupyter lab
-# or: uv run jupyter notebook
+just lab
+# or without just:
+JUPYTER_CONFIG_PATH=.jupyter uv run jupyter lab
 ```
 
 Open any notebook under `notebooks/`:
-- `notebooks/SotM34.ipynb`
-- `notebooks/Threatglass.ipynb`
-- `notebooks/USMA_CDX_Network.ipynb`
+- [notebooks/SotM34.ipynb](./notebooks/SotM34.ipynb) ([`.py`](./notebooks/SotM34.py))
+- [notebooks/Threatglass.ipynb](./notebooks/Threatglass.ipynb) ([`.py`](./notebooks/Threatglass.py))
+- [notebooks/USMA_CDX_Network.ipynb](./notebooks/USMA_CDX_Network.ipynb) ([`.py`](./notebooks/USMA_CDX_Network.py))
 
 ## 🔧 Development
 
-Shared parsing, time-series preparation, PyTorch LSTM forecasting, anomaly detection, meta-alert aggregation, and plotting live in the typed `src/smart_network_sensor/` package (built with `uv_build`).
+Shared parsing, time-series preparation, PyTorch LSTM forecasting, anomaly detection, meta-alert aggregation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
 
-Notebooks are paired with `py:percent` Python files via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` and `notebooks/*.ipynb`) so diffs stay readable while outputs still render on GitHub. Edit either side and sync pairs with `jupytext --sync`.
+Notebooks are paired with `py:percent` Python files via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` and `notebooks/*.ipynb`) so diffs stay readable while outputs still render on GitHub. Edit either side and sync pairs with `just sync`.
 
-### Git hooks (`prek`)
+### Git hooks & checks
 
-Install the `pre-commit` and `pre-push` hooks with **[prek](https://prek.j178.dev/)**:
+**[prek](https://prek.j178.dev/)** runs on commit (file checks, `uv lock --check`, Jupytext sync, Ruff lint/format, `ty`, and notebook sync tests) and on push (`pytest -W error` and `uv audit`). Dependencies use a 7-day cooldown (`exclude-newer = "7 days"`) with weekly Dependabot updates.
 
-```bash
-uv run prek install
-```
-
-On commit, `prek` runs file checks (large files, JSON/TOML/YAML syntax, private keys, LF line endings, conflict markers), checks `uv.lock`, syncs and formats paired Jupytext notebooks (`notebooks/*.py` and `notebooks/*.ipynb`, keeping `.ipynb` outputs), runs **Ruff** and **ty**, and verifies notebook sync and outputs. On push, `prek` runs `pytest -W error`.
-
-### Common commands
+Common recipes from [`justfile`](./justfile) (run `just` to list all; each wraps `uv run --locked`):
 
 ```bash
-uv run ruff check                          # Lint src/, tests/, and notebooks/*.py
-uv run ruff format --check                 # Verify formatting
-uv run ty check                            # Static type checking (Astral ty)
-uv run pytest -W error                     # Unit, synthetic pipeline, and Jupytext sync tests
-uv run jupytext --sync notebooks/*.py      # Sync paired .py and .ipynb notebooks
-uv run jupyter execute --inplace notebooks/*.ipynb  # Re-run all notebooks
-uv run prek run --all-files                # Run all pre-commit hooks
+just setup       # Sync environment and install prek hooks
+just lab         # Launch JupyterLab with repo .jupyter/ config
+just sync        # Sync paired .py / .ipynb notebooks and format with Ruff
+just execute-all # Re-run all notebooks and re-sync pairs
+just check       # Run sync-check, ruff, ty, pytest -W error, and uv audit
+just hooks       # Run all prek hooks across tracked files
 ```
 
 ## 🪄 Tech/frameworks used
