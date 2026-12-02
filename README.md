@@ -24,7 +24,7 @@
 
 ## ✍️ Foreword
 
-NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. Here are analyzed 3 public datasets, resulting in a 96–99.7% compression ratio over the number of generated alerts using an LSTM time-series forecaster and residual anomaly detection.
+NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. This repository analyzes 3 public captures (`SotM34`, `Threatglass`, and `USMA CDX`), achieving a 93.4–99.8% alert-to-episode compression ratio while retaining 100.0% of critical Priority-1 alerts using channel-independent Huber-quantile forecasting, regime-aware conformal anomaly detection, multi-scale risk scoring, and Time-Cosine episode correlation.
 
 <div align="center">
   <img width="650" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/example.png" alt="smart-network-sensor example">
@@ -64,7 +64,7 @@ Open any notebook under `notebooks/`:
 
 ## 🔧 Development
 
-Shared parsing, time-series preparation, PyTorch LSTM forecasting, anomaly detection, meta-alert aggregation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
+Shared parsing (Snort 2 syslog/fast/full, Suricata EVE JSON, and Snort 3 `alert_json`), time-series preparation (`ArcsinhScaler`), PyTorch quantile and LSTM forecasting, regime-aware conformal anomaly detection, multi-scale risk scoring, Time-Cosine episode correlation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
 
 Notebooks are paired with `py:percent` Python files via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` and `notebooks/*.ipynb`) so diffs stay readable while outputs still render on GitHub. Edit either side and sync pairs with `just sync`.
 
@@ -88,7 +88,7 @@ just hooks       # Run all prek hooks across tracked files
 - [Python 3.15](https://www.python.org/)
 - [uv](https://docs.astral.sh/uv/), [Ruff](https://docs.astral.sh/ruff/), & [ty](https://docs.astral.sh/ty/): Python packaging, linting/formatting, and type checking.
 - [prek](https://prek.j178.dev/): Git hook runner for pre-commit, pre-push, and CI checks.
-- [PyTorch](https://pytorch.org/): LSTM alert forecaster.
+- [PyTorch](https://pytorch.org/): Huber-quantile and LSTM alert forecasters.
 - [JupyterLab](https://jupyter.org/) & [Jupytext](https://jupytext.readthedocs.io/): Notebooks paired with `py:percent` scripts.
 - [Pandas](https://pandas.pydata.org/), [NumPy](https://numpy.org/), [scikit-learn](https://scikit-learn.org/), & [Matplotlib](https://matplotlib.org/): Data processing, scaling/metrics, and visualization.
 

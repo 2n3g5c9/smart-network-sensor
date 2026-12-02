@@ -4,8 +4,8 @@ build-backend = "uv_build"
 
 [project]
 name = "smart-network-sensor"
-version = "0.2.0"
-description = "LSTM-based anomaly detection and meta-alert compression for Snort NIDS captures."
+version = "0.3.0"
+description = "Huber-quantile forecasting, regime-aware conformal anomaly detection, and Time-Cosine episode correlation for Snort and Suricata NIDS captures."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

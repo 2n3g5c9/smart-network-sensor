@@ -19,28 +19,32 @@
 # Network capture from Threatglass, a threat intelligence focused company.
 
 # %%
+from datetime import timedelta
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
 
 from smart_network_sensor import (
-    TrainingConfig,
+    ConformalConfig,
+    QuantileTrainingConfig,
     aggregate_by_sid,
-    aggregate_meta_alerts,
     apply_plot_style,
     compute_rmse,
-    detect_anomalies,
+    correlate_episodes,
+    detect_conformal_anomalies,
     parse_threatglass,
     plot_anomalies,
+    plot_conformal_pvalues,
     plot_prediction_error,
     plot_sid_timeseries,
     plot_training_history,
-    predict_forecaster,
-    prepare_lstm_split,
+    predict_quantile_forecaster,
+    prepare_forecast_split,
+    score_alert_risk,
     select_top_sids,
-    summarize_meta_alerts,
-    train_forecaster,
+    summarize_episodes,
+    train_quantile_forecaster,
 )
 
 apply_plot_style()
@@ -48,7 +52,9 @@ apply_plot_style()
 # %%
 DATA_PATH = Path("../data/threatglass_samples")
 N_SIDS = 100
-CONFIG = TrainingConfig(max_epochs=2000, neurons=50, patience=100, seed=42)
+LOOKBACK = 14
+FORECAST_CONFIG = QuantileTrainingConfig(max_epochs=600, patience=60, seed=42)
+CONFORMAL_CONFIG = ConformalConfig(alpha=0.02, regime_aware=False, combination="harmonic")
 
 # %% [markdown]
 # ## Data preparation
@@ -63,7 +69,7 @@ snort_df.describe(include="all")
 
 # %% [markdown]
 # ## Data modeling
-# Aggregate alert counts per SID over time and focus on the top-`N_SIDS` signatures.
+# Build complete regular daily count grids per SID and select the top `N_SIDS` signatures.
 
 # %%
 grouped_snort_df, frequency = aggregate_by_sid(snort_df)
@@ -79,52 +85,102 @@ plot_sid_timeseries(
 plt.show()
 
 # %% [markdown]
-# ## Prediction
-# Forecast aggregated per-SID alert flows using a PyTorch LSTM neural network with early stopping.
+# ## Probabilistic forecasting
+# Split the daily grid into chronological train/validation/test windows with `ArcsinhScaler` fit on training rows, then train `QuantileForecaster`.
 
 # %%
-scaler, split = prepare_lstm_split(top_snort_df, top_sids)
-(split.train_x.shape, split.train_y.shape, split.test_x.shape, split.test_y.shape)
+scaler, split = prepare_forecast_split(
+    top_snort_df,
+    top_sids,
+    lookback=LOOKBACK,
+    train_ratio=0.5,
+    val_ratio=0.15,
+)
+assert split.val_x is not None
+assert split.val_y is not None
+assert split.val_index is not None
+(split.train_x.shape, split.val_x.shape, split.test_x.shape)
 
 # %%
-result = train_forecaster(split.train_x, split.train_y, config=CONFIG)
+result = train_quantile_forecaster(
+    split.train_x,
+    split.train_y,
+    val_x=split.val_x,
+    val_y=split.val_y,
+    config=FORECAST_CONFIG,
+)
 plot_training_history(result)
 plt.show()
 
 # %%
-yhat = predict_forecaster(result.model, split.test_x)
-inv_yhat = scaler.inverse_transform(yhat)
-inv_y = scaler.inverse_transform(split.test_y)
+q_val = predict_quantile_forecaster(result.model, split.val_x).inverse_transform(scaler)
+q_test = predict_quantile_forecaster(result.model, split.test_x).inverse_transform(scaler)
 
-rmse = compute_rmse(inv_y, inv_yhat)
+val_df = pd.DataFrame(
+    scaler.inverse_transform(split.val_y),
+    columns=pd.Index(top_sids),
+    index=split.val_index,
+)
+y_df = pd.DataFrame(
+    scaler.inverse_transform(split.test_y),
+    columns=pd.Index(top_sids),
+    index=split.test_index,
+)
+y_hat_df = pd.DataFrame(q_test.median, columns=pd.Index(top_sids), index=split.test_index)
+
+rmse = compute_rmse(y_df.to_numpy(), q_test.median)
 print(f"RMSE test: {rmse:.3f} (stopped at epoch {result.epochs_run})")
 
-y_hat_df = pd.DataFrame(inv_yhat, columns=pd.Index(top_sids), index=split.test_index)
-y_df = pd.DataFrame(inv_y, columns=pd.Index(top_sids), index=split.test_index)
 plot_prediction_error(y_df, y_hat_df)
 plt.show()
 
 # %% [markdown]
-# ## Anomaly detection
+# ## Online conformal anomaly detection
+# Calibrate causal upper-tail conformal p-values on the validation horizon with anomaly-gated online updates.
 
 # %%
-anomalies = detect_anomalies(y_df, y_hat_df, frequency)
-plot_anomalies(y_df, anomalies)
+conformal = detect_conformal_anomalies(
+    y_df,
+    q_test,
+    frequency,
+    cal_actual=val_df,
+    cal_predicted=q_val,
+    config=CONFORMAL_CONFIG,
+)
+plot_anomalies(y_df, conformal.anomalies)
+plt.show()
+
+# %%
+plot_conformal_pvalues(conformal, alpha=CONFORMAL_CONFIG.alpha)
 plt.show()
 
 # %% [markdown]
-# ## Meta-alerting on anomalies
-# Aggregate raw alerts falling within detected anomaly windows into deduplicated meta-alerts.
+# ## Multi-scale risk scoring and episode correlation
+# Score all raw alerts (retaining sparse Priority-1 exploit signatures outside the top-100 volume set) and correlate escalated alerts into attack episodes via Time-Cosine graphs.
 
 # %%
-meta_alerts = aggregate_meta_alerts(snort_df, anomalies)
-meta_alerts.head()
+risk_scores = score_alert_risk(snort_df, sid_p_values=conformal.sid_p_values, freq=frequency)
+episodes = correlate_episodes(
+    snort_df,
+    risk_scores=risk_scores,
+    anomalies=conformal.anomalies,
+    test_start=split.test_index[0],
+    time_threshold=timedelta(hours=6),
+    theta_seconds=32400.0,
+)
+episodes.head()
 
 # %%
-summary = summarize_meta_alerts(snort_df, meta_alerts)
-print(f"Number of alerts without AI: {summary.raw_test_alerts}")
-print(f"Number of alerts with AI: {summary.meta_alert_count}")
+summary = summarize_episodes(snort_df, episodes, test_start=split.test_index[0])
+print(f"Test-horizon raw alerts: {summary.raw_test_alerts}")
+print(
+    f"Correlated attack episodes: {summary.episode_count} ({summary.escalated_alerts} escalated alerts)"
+)
 print(f"Compression ratio: {summary.compression_ratio:.2f}%")
+print(
+    f"Priority-1 recall: {summary.priority1_recall:.2f}% "
+    f"({summary.priority1_retained_alerts}/{summary.priority1_test_alerts})"
+)
 print(f"{summary.spotted_machines} spotted machines, {summary.spotted_ports} spotted ports")
 print(f"Most aggressive machines: {summary.most_aggressive_machines}")
 print(f"Most targeted machines: {summary.most_targeted_machines}")
