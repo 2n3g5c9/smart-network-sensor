@@ -11,22 +11,32 @@ import pandas as pd
 from matplotlib.figure import Figure
 
 from smart_network_sensor import (
+    ConformalConfig,
+    QuantileTrainingConfig,
     TrainingConfig,
     aggregate_by_sid,
     aggregate_meta_alerts,
     apply_plot_style,
     compute_rmse,
+    correlate_episodes,
     detect_anomalies,
+    detect_conformal_anomalies,
     parse_sotm34,
     plot_anomalies,
+    plot_conformal_pvalues,
     plot_prediction_error,
     plot_sid_timeseries,
     plot_training_history,
     predict_forecaster,
+    predict_quantile_forecaster,
+    prepare_forecast_split,
     prepare_lstm_split,
+    score_alert_risk,
     select_top_sids,
+    summarize_episodes,
     summarize_meta_alerts,
     train_forecaster,
+    train_quantile_forecaster,
 )
 
 NOTEBOOKS_DIR = Path(__file__).resolve().parent.parent / "notebooks"
@@ -204,6 +214,99 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
             leaked = list(plt.get_fignums())
             plt.close("all")
     assert leaked == []
+
+
+def test_v3_quantile_conformal_episode_pipeline(tmp_path: Path) -> None:
+    log_path = _write_synthetic_sotm34_log(
+        tmp_path / "synthetic_v3.log",
+        total_hours=60,
+        burst_hour=50,
+    )
+    snort_df = parse_sotm34(log_path, default_year=2005)
+    grouped_df, freq = aggregate_by_sid(snort_df)
+    assert freq == "h"
+    assert len(grouped_df) == 60
+
+    top_df, top_sids = select_top_sids(snort_df, freq, n_sids=3)
+    scaler, split = prepare_forecast_split(
+        top_df,
+        top_sids,
+        lookback=6,
+        train_ratio=0.5,
+        val_ratio=0.2,
+    )
+    assert split.val_x is not None
+    assert split.val_y is not None
+    assert split.val_index is not None
+
+    q_cfg = QuantileTrainingConfig(max_epochs=80, patience=20, seed=42)
+    q_res = train_quantile_forecaster(
+        split.train_x,
+        split.train_y,
+        val_x=split.val_x,
+        val_y=split.val_y,
+        config=q_cfg,
+    )
+    q_val = predict_quantile_forecaster(q_res.model, split.val_x).inverse_transform(scaler)
+    q_test = predict_quantile_forecaster(q_res.model, split.test_x).inverse_transform(scaler)
+
+    val_df = pd.DataFrame(
+        scaler.inverse_transform(split.val_y),
+        columns=pd.Index(top_sids),
+        index=split.val_index,
+    )
+    test_df = pd.DataFrame(
+        scaler.inverse_transform(split.test_y),
+        columns=pd.Index(top_sids),
+        index=split.test_index,
+    )
+    pred_df = pd.DataFrame(q_test.median, columns=pd.Index(top_sids), index=split.test_index)
+
+    rmse = compute_rmse(test_df.to_numpy(), q_test.median)
+    assert math.isfinite(rmse)
+    assert rmse >= 0.0
+
+    conformal = detect_conformal_anomalies(
+        test_df,
+        q_test,
+        freq,
+        cal_actual=val_df,
+        cal_predicted=q_val,
+        config=ConformalConfig(alpha=0.05, regime_aware=True),
+    )
+    assert "1001" in conformal.anomalies
+
+    risk = score_alert_risk(snort_df, sid_p_values=conformal.sid_p_values, freq=freq)
+    episodes = correlate_episodes(
+        snort_df,
+        risk_scores=risk,
+        anomalies=conformal.anomalies,
+        test_start=split.test_index[0],
+    )
+    assert not episodes.empty
+
+    ep_summary = summarize_episodes(snort_df, episodes, test_start=split.test_index[0])
+    assert ep_summary.raw_test_alerts > 0
+    assert ep_summary.episode_count == len(episodes)
+    assert 0.0 < ep_summary.compression_ratio <= 100.0
+    assert ep_summary.priority1_recall == 100.0
+
+    matplotlib.use("Agg")
+    figs: list[Figure] = []
+    with plt.rc_context():
+        try:
+            apply_plot_style()
+            figs.append(plot_training_history(q_res))
+            figs.append(plot_prediction_error(test_df, pred_df))
+            figs.append(plot_anomalies(test_df, conformal.anomalies))
+            figs.append(plot_conformal_pvalues(conformal, alpha=0.05))
+            for fig in figs:
+                assert isinstance(fig, Figure)
+                fig.canvas.draw()
+        finally:
+            for fig in figs:
+                plt.close(fig)
+            plt.close("all")
 
 
 def test_notebooks_in_sync() -> None:

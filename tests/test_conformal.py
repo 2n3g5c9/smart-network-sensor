@@ -1,0 +1,243 @@
+from datetime import timedelta
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+from matplotlib.figure import Figure
+
+from smart_network_sensor.anomalies import AnomalyWindow
+from smart_network_sensor.conformal import (
+    ConformalConfig,
+    ConformalResult,
+    detect_conformal_anomalies,
+)
+from smart_network_sensor.model import QuantileForecast
+from smart_network_sensor.plotting import plot_conformal_pvalues
+
+
+def _make_quantile_forecast(
+    q50: np.ndarray,
+    q90: np.ndarray,
+    q99: np.ndarray,
+) -> QuantileForecast:
+    stacked = np.stack([q50, q90, q99], axis=-1).astype(np.float64)
+    return QuantileForecast(
+        median=np.ascontiguousarray(q50, dtype=np.float64),
+        quantiles=np.ascontiguousarray(stacked, dtype=np.float64),
+        levels=(0.5, 0.9, 0.99),
+    )
+
+
+def test_detect_conformal_anomalies_prevents_masking_and_ignores_negative_drops() -> None:
+    cal_idx = pd.date_range("2026-01-01", periods=48, freq="h")
+    test_idx = pd.date_range("2026-01-03", periods=24, freq="h")
+
+    cal_actual = pd.DataFrame({"100": np.ones(48), "200": np.zeros(48)}, index=cal_idx)
+    cal_q = _make_quantile_forecast(
+        np.column_stack([np.ones(48), np.zeros(48)]),
+        np.column_stack([np.full(48, 2.0), np.full(48, 0.5)]),
+        np.column_stack([np.full(48, 3.0), np.full(48, 1.0)]),
+    )
+
+    # In test: SID "100" has a moderate attack (count=25) at hour 4 AND a huge scan (count=5000)
+    # at hour 15, followed by a post-spike drop where actual=0 while predicted=80 at hour 16.
+    # Oracle test-set mean + 3*std would be masked by the 5000 spike (mean~210, std~1020 ->
+    # threshold ~3270, missing the count=25 attack!), whereas causal conformal catches BOTH
+    # without extending into the negative residual at hour 16.
+    test_100 = np.ones(24)
+    test_100[4] = 25.0
+    test_100[15] = 5000.0
+    test_100[16] = 0.0
+    test_actual = pd.DataFrame({"100": test_100, "200": np.zeros(24)}, index=test_idx)
+
+    q50_te = np.column_stack([np.ones(24), np.zeros(24)])
+    q90_te = np.column_stack([np.full(24, 2.0), np.full(24, 0.5)])
+    q99_te = np.column_stack([np.full(24, 3.0), np.full(24, 1.0)])
+    # Predicted spike at hour 16 while actual dropped to 0 -> negative residual must NOT extend
+    q50_te[16, 0], q90_te[16, 0], q99_te[16, 0] = 80.0, 90.0, 100.0
+    test_q = _make_quantile_forecast(q50_te, q90_te, q99_te)
+
+    result = detect_conformal_anomalies(
+        test_actual,
+        test_q,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_q,
+        config=ConformalConfig(alpha=0.02, regime_aware=True, combination="harmonic"),
+    )
+
+    assert isinstance(result, ConformalResult)
+    assert "200" not in result.anomalies
+    assert result.sid_p_values["200"].min() == pytest.approx(1.0)
+    assert result.anomalies["100"] == [
+        AnomalyWindow(start=test_idx[4], end=test_idx[4] + timedelta(hours=1)),
+        AnomalyWindow(start=test_idx[15], end=test_idx[15] + timedelta(hours=1)),
+    ]
+    assert float(result.global_p_values.iloc[4]) < 0.05
+    assert float(result.global_p_values.iloc[15]) < 0.01
+    assert float(result.sid_p_values["100"].iloc[16]) == pytest.approx(1.0)
+
+
+def test_detect_conformal_anomalies_regime_awareness_and_fisher_combination() -> None:
+    # Daytime (08:00-19:00) has noisy residuals up to 15; nighttime (20:00-07:00) is quiet (0..1).
+    # A count of 8 at 02:00 (nighttime) should be flagged under regime_aware=True!
+    cal_idx = pd.date_range("2026-01-01 00:00:00", periods=72, freq="h")
+    is_day_cal = (cal_idx.hour >= 8) & (cal_idx.hour < 20)
+    cal_vals = np.where(is_day_cal, 12.0, 0.0)
+    cal_actual = pd.DataFrame({"100": cal_vals}, index=cal_idx)
+    cal_pred = pd.DataFrame({"100": np.zeros(72)}, index=cal_idx)
+
+    test_idx = pd.date_range("2026-01-04 00:00:00", periods=12, freq="h")
+    test_vals = np.zeros(12)
+    test_vals[2] = 8.0  # 02:00 AM nighttime burst (smaller than daytime normal=12, huge for night!)
+    test_actual = pd.DataFrame({"100": test_vals}, index=test_idx)
+    test_pred = pd.DataFrame({"100": np.zeros(12)}, index=test_idx)
+
+    regime_res = detect_conformal_anomalies(
+        test_actual,
+        test_pred,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_pred,
+        config=ConformalConfig(alpha=0.05, regime_aware=True, combination="fisher"),
+    )
+    pooled_res = detect_conformal_anomalies(
+        test_actual,
+        test_pred,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_pred,
+        config=ConformalConfig(alpha=0.05, regime_aware=False, combination="fisher"),
+    )
+
+    assert "100" in regime_res.anomalies
+    assert regime_res.anomalies["100"] == [
+        AnomalyWindow(start=test_idx[2], end=test_idx[2] + timedelta(hours=1))
+    ]
+    assert "100" not in pooled_res.anomalies
+
+
+def test_detect_conformal_anomalies_contiguous_burst_spans_full_end_bucket_and_plots() -> None:
+    cal_idx = pd.date_range("2026-01-01", periods=24, freq="h")
+    test_idx = pd.date_range("2026-01-02", periods=10, freq="h")
+    cal_df = pd.DataFrame({"100": np.zeros(24)}, index=cal_idx)
+
+    # Sustained 3-hour attack across hours 3, 4, 5: anomaly freezing prevents hour 3 from
+    # poisoning hours 4 and 5, and the half-open window spans [test_idx[3], test_idx[5] + 1h).
+    vals = np.zeros(10)
+    vals[3:6] = [40.0, 35.0, 30.0]
+    test_actual = pd.DataFrame({"100": vals}, index=test_idx)
+    test_pred = pd.DataFrame({"100": np.zeros(10)}, index=test_idx)
+
+    res = detect_conformal_anomalies(
+        test_actual,
+        test_pred,
+        freq="h",
+        cal_actual=cal_df,
+        cal_predicted=cal_df,
+        config=ConformalConfig(alpha=0.02),
+    )
+    assert res.anomalies == {
+        "100": [AnomalyWindow(start=test_idx[3], end=test_idx[5] + timedelta(hours=1))]
+    }
+
+    import matplotlib
+    import matplotlib.pyplot as plt
+
+    matplotlib.use("Agg")
+    fig = plot_conformal_pvalues(res, alpha=0.02)
+    try:
+        assert isinstance(fig, Figure)
+        fig.canvas.draw()
+    finally:
+        plt.close(fig)
+
+
+def test_conformal_config_and_input_validation() -> None:
+    with pytest.raises(ValueError, match="alpha"):
+        ConformalConfig(alpha=0.0)
+    with pytest.raises(ValueError, match="alpha"):
+        ConformalConfig(alpha=1.0)
+    with pytest.raises(ValueError, match="freeze_alpha"):
+        ConformalConfig(freeze_alpha=1.5)
+    with pytest.raises(ValueError, match="decay"):
+        ConformalConfig(decay=0.0)
+    with pytest.raises(ValueError, match="min_regime_samples"):
+        ConformalConfig(min_regime_samples=0)
+    with pytest.raises(ValueError, match="max_history"):
+        ConformalConfig(max_history=0)
+    bad_combo: Any = "invalid"
+    with pytest.raises(ValueError, match="combination"):
+        ConformalConfig(combination=bad_combo)
+
+    idx = pd.date_range("2026-01-01", periods=4, freq="h")
+    df = pd.DataFrame({"100": [0.0, 1.0, 0.0, 1.0]}, index=idx)
+
+    bad_freq: Any = "W"
+    with pytest.raises(ValueError, match="freq"):
+        detect_conformal_anomalies(df, df, freq=bad_freq)
+    with pytest.raises(ValueError, match="both be provided"):
+        detect_conformal_anomalies(df, df, freq="h", cal_actual=df)
+    with pytest.raises(TypeError, match="DatetimeIndex"):
+        detect_conformal_anomalies(df.reset_index(drop=True), df, freq="h")
+    with pytest.raises(ValueError, match="Column mismatch"):
+        detect_conformal_anomalies(
+            df,
+            df,
+            freq="h",
+            cal_actual=pd.DataFrame({"999": [0.0, 0.0, 0.0, 0.0]}, index=idx),
+            cal_predicted=pd.DataFrame({"999": [0.0, 0.0, 0.0, 0.0]}, index=idx),
+        )
+
+
+def test_detect_conformal_anomalies_handles_empty_frames() -> None:
+    empty_idx = pd.DatetimeIndex([], dtype="datetime64[ns]")
+    empty_df = pd.DataFrame({"100": pd.Series(dtype=np.float64)}, index=empty_idx)
+    res = detect_conformal_anomalies(empty_df, empty_df, freq="D")
+    assert res.anomalies == {}
+    assert res.sid_p_values.empty
+    assert res.global_p_values.empty
+
+
+def test_conformal_symmetric_quantile_levels_and_sparse_100_sid_fisher() -> None:
+    cal_idx = pd.date_range("2026-01-01", periods=24, freq="h")
+    test_idx = pd.date_range("2026-01-02", periods=6, freq="h")
+    cols = [str(1000 + i) for i in range(100)]
+
+    cal_actual = pd.DataFrame(np.zeros((24, 100)), index=cal_idx, columns=cols)
+    test_arr = np.zeros((6, 100))
+    test_arr[2, 0] = 50.0  # Single-SID spike across 100 sparse channels
+    test_actual = pd.DataFrame(test_arr, index=test_idx, columns=cols)
+
+    # Levels=(0.1, 0.5, 0.9): upper quantile must pick 0.9 (index 2), NOT 0.5 (index -2)!
+    cal_q = QuantileForecast(
+        median=np.full((24, 100), 1.0),
+        quantiles=np.stack(
+            [np.zeros((24, 100)), np.full((24, 100), 1.0), np.full((24, 100), 5.0)],
+            axis=-1,
+        ),
+        levels=(0.1, 0.5, 0.9),
+    )
+    test_q = QuantileForecast(
+        median=np.full((6, 100), 1.0),
+        quantiles=np.stack(
+            [np.zeros((6, 100)), np.full((6, 100), 1.0), np.full((6, 100), 5.0)],
+            axis=-1,
+        ),
+        levels=(0.1, 0.5, 0.9),
+    )
+    # Normal count=3 (above median=1, below q90=5) must NOT trigger an anomaly
+    test_actual.iloc[0, 1] = 3.0
+
+    res = detect_conformal_anomalies(
+        test_actual,
+        test_q,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_q,
+        config=ConformalConfig(alpha=0.02, combination="fisher"),
+    )
+    assert "1001" not in res.anomalies
+    assert "1000" in res.anomalies
+    assert float(res.global_p_values.iloc[2]) < 0.01

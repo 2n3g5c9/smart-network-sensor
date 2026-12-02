@@ -717,6 +717,26 @@ def test_summarize_meta_alerts_metrics_null_filtering_and_deterministic_ties() -
     assert overlap_summary.most_aggressive_machines == ["10.0.0.1", "10.0.0.2"]
     assert overlap_summary.most_targeted_machines == ["10.0.0.2", "10.0.0.3"]
 
+    # When test_start is provided, raw_test_alerts counts exact alerts at or after test_start
+    skewed_raw = pd.DataFrame(
+        {
+            "Date": [
+                pd.Timestamp("2020-01-01 00:00:00"),
+                pd.Timestamp("2020-01-01 01:00:00"),
+                pd.Timestamp("2020-01-01 02:00:00"),
+                pd.Timestamp("2020-01-02 00:00:00"),
+            ],
+            "SID": ["1", "1", "1", "1"],
+        }
+    )
+    exact_summary = summarize_meta_alerts(
+        skewed_raw,
+        overlap_meta,
+        test_start=pd.Timestamp("2020-01-02 00:00:00"),
+    )
+    assert exact_summary.raw_test_alerts == 1
+    assert exact_summary.compression_ratio == pytest.approx(0.0)
+
 
 def test_summarize_meta_alerts_handles_empty_inputs() -> None:
     empty_meta = aggregate_meta_alerts(
