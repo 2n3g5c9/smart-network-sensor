@@ -7,8 +7,10 @@ import pandas as pd
 import pytest
 
 from smart_network_sensor.timeseries import (
+    ArcsinhScaler,
     SupervisedSplit,
     aggregate_by_sid,
+    prepare_forecast_split,
     prepare_lstm_split,
     scale_series,
     select_top_sids,
@@ -543,3 +545,112 @@ def test_prepare_lstm_split_keeps_test_index_aligned_when_trailing_nan_dropped()
 
     assert split.test_index.equals(index[4:5])
     np.testing.assert_allclose(scaler.inverse_transform(split.test_y), [[5.0]])
+
+
+def test_aggregate_and_select_top_sids_reindex_complete_regular_grid() -> None:
+    t0 = datetime(2020, 1, 1, 0, 0, 0)
+    alerts = pd.DataFrame(
+        [
+            {"Date": t0, "SID": "100"},
+            {"Date": t0, "SID": "100"},
+            {"Date": t0 + timedelta(hours=3), "SID": "200"},
+            {"Date": t0 + timedelta(hours=3), "SID": "200"},
+            # Non-top SID defines the final capture timestamp at t0 + 5h
+            {"Date": t0 + timedelta(hours=5), "SID": "300"},
+        ]
+    )
+
+    grouped, freq = aggregate_by_sid(alerts, min_periods=10)
+    top_df, top_sids = select_top_sids(alerts, freq, n_sids=2)
+
+    expected_idx = pd.date_range(t0, t0 + timedelta(hours=5), freq="h", name="Date")
+    assert freq == "h"
+    assert grouped.index.equals(expected_idx)
+    assert top_df.index.equals(expected_idx)
+    assert top_sids == ["100", "200"]
+    assert list(top_df["100"]) == [2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert list(top_df["200"]) == [0.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+
+
+def test_prepare_lstm_split_eliminates_test_set_scaler_leakage_and_supports_multilag() -> None:
+    index = pd.date_range("2020-01-01", periods=10, freq="h")
+    base_df = pd.DataFrame(
+        {"100": [0.0, 2.0, 4.0, 2.0, 4.0, 2.0, 3.0, 2.0, 4.0, 5.0]},
+        index=index,
+    )
+    spiked_df = base_df.copy()
+    spiked_df.iloc[-1, 0] = 10_000.0  # Massive future test spike must NOT leak into train scaling
+
+    scaler_base, split_base = prepare_lstm_split(base_df, ["100"], train_ratio=0.5)
+    scaler_spiked, split_spiked = prepare_lstm_split(spiked_df, ["100"], train_ratio=0.5)
+
+    np.testing.assert_allclose(split_base.train_x, split_spiked.train_x)
+    np.testing.assert_allclose(split_base.train_y, split_spiked.train_y)
+    np.testing.assert_allclose(scaler_base.data_max_, scaler_spiked.data_max_)
+    np.testing.assert_allclose(
+        scaler_spiked.inverse_transform(split_spiked.test_y),
+        spiked_df.loc[split_spiked.test_index].to_numpy(dtype=np.float64),
+    )
+
+    # Multi-step lookback n_in=3 produces (samples, 3, n_features)
+    _, multi = prepare_lstm_split(base_df, ["100"], train_ratio=0.5, n_in=3)
+    assert multi.train_x.shape[1] == 3
+    assert multi.test_x.shape[1] == 3
+
+
+def test_arcsinh_scaler_handles_all_zero_columns_spikes_and_roundtrip() -> None:
+    train = np.array([[0.0, 0.0], [0.0, 10.0], [0.0, 20.0]], dtype=np.float64)
+    scaler = ArcsinhScaler(min_scale=1.0, clip_non_negative=True)
+    scaled_train = scaler.fit_transform(train)
+
+    assert scaler.scales_.shape == (2,)
+    assert scaler.scales_[0] == pytest.approx(1.0)
+    assert scaler.scales_[1] == pytest.approx(10.0)
+    assert scaled_train[0, 0] == pytest.approx(0.0)
+    np.testing.assert_allclose(scaler.inverse_transform(scaled_train), train)
+
+    test = np.array([[5.0, 5000.0]], dtype=np.float64)
+    scaled_test = scaler.transform(test)
+    assert np.isfinite(scaled_test).all()
+    np.testing.assert_allclose(scaler.inverse_transform(scaled_test), test)
+
+    # Negative predictions clamp cleanly to 0.0 when clip_non_negative=True
+    neg = scaler.inverse_transform(np.array([[-2.0, -1.0]], dtype=np.float64))
+    np.testing.assert_allclose(neg, [[0.0, 0.0]])
+
+
+def test_prepare_forecast_split_creates_leak_free_train_val_test_windows() -> None:
+    index = pd.date_range("2020-01-01", periods=30, freq="h")
+    df = pd.DataFrame(
+        {
+            "100": np.linspace(0.0, 29.0, 30),
+            "200": np.zeros(30, dtype=np.float64),  # All-zero in train, spikes only in test
+        },
+        index=index,
+    )
+    df.iloc[-1, 1] = 500.0
+
+    scaler, split = prepare_forecast_split(
+        df,
+        ["100", "200"],
+        lookback=4,
+        train_ratio=0.5,
+        val_ratio=0.2,
+    )
+
+    assert isinstance(scaler, ArcsinhScaler)
+    assert scaler.scales_[1] == pytest.approx(1.0)  # Zero test leakage from the 500.0 tail spike
+    assert split.train_x.shape[1:] == (4, 2)
+    assert split.val_x is not None
+    assert split.val_y is not None
+    assert split.val_index is not None
+    assert split.val_x.shape[1:] == (4, 2)
+    assert split.test_x.shape[1:] == (4, 2)
+    assert len(split.val_index) == split.val_y.shape[0]
+    assert len(split.test_index) == split.test_y.shape[0]
+    assert split.val_index[-1] < split.test_index[0]
+
+    np.testing.assert_allclose(
+        scaler.inverse_transform(split.test_y),
+        df.loc[split.test_index].to_numpy(dtype=np.float64),
+    )
