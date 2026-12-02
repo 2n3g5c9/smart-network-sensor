@@ -2,7 +2,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-import pandas as pd
+import polars as pl
 import pytest
 
 from smart_network_sensor.parsers import (
@@ -16,12 +16,7 @@ from smart_network_sensor.parsers import (
 
 
 class _AlertParser(Protocol):
-    def __call__(self, path: Path | str, *, default_year: int = ...) -> pd.DataFrame: ...
-
-
-def _as_pydatetime(value: object) -> datetime:
-    assert isinstance(value, pd.Timestamp)
-    return value.to_pydatetime()
+    def __call__(self, path: Path | str, *, default_year: int = ...) -> pl.DataFrame: ...
 
 
 def test_parse_sotm34_handles_double_space_days_and_optional_fields(tmp_path: Path) -> None:
@@ -46,26 +41,25 @@ def test_parse_sotm34_handles_double_space_days_and_optional_fields(tmp_path: Pa
     df = parse_sotm34(log, default_year=2005)
 
     assert tuple(df.columns) == ALERT_COLUMNS
-    assert pd.api.types.is_datetime64_any_dtype(df["Date"])
-    assert list(df.index) == [0, 1]
+    assert isinstance(df.schema["Date"], pl.Datetime)
     assert len(df) == 2
 
     # Sorted chronologically: Feb 25 comes before Mar 1; assert all 11 columns
-    first = df.iloc[0]
-    assert _as_pydatetime(first["Date"]) == datetime(2005, 2, 25, 12, 23, 54)
+    first = df.row(0, named=True)
+    assert first["Date"] == datetime(2005, 2, 25, 12, 23, 54)
     assert first["GID"] == "1"
     assert first["SID"] == "2003"
     assert first["Rev"] == "8"
     assert first["Description"] == "MS-SQL Worm"
-    assert pd.isna(first["Classification"])
+    assert first["Classification"] is None
     assert first["Priority"] == "2"
     assert first["IPsrc"] == "61.185.28.41"
     assert first["Psrc"] == "1067"
     assert first["IPdst"] == "11.11.79.89"
     assert first["Pdst"] == "1434"
 
-    second = df.iloc[1]
-    assert _as_pydatetime(second["Date"]) == datetime(2005, 3, 1, 8, 5, 10)
+    second = df.row(1, named=True)
+    assert second["Date"] == datetime(2005, 3, 1, 8, 5, 10)
     assert second["GID"] == "1"
     assert second["SID"] == "483"
     assert second["Rev"] == "5"
@@ -73,9 +67,9 @@ def test_parse_sotm34_handles_double_space_days_and_optional_fields(tmp_path: Pa
     assert second["Classification"] == "Misc activity"
     assert second["Priority"] == "3"
     assert second["IPsrc"] == "70.81.243.88"
-    assert pd.isna(second["Psrc"])
+    assert second["Psrc"] is None
     assert second["IPdst"] == "11.11.79.100"
-    assert pd.isna(second["Pdst"])
+    assert second["Pdst"] is None
 
 
 def test_parse_threatglass_handles_leap_day_and_sorts(tmp_path: Path) -> None:
@@ -99,25 +93,24 @@ def test_parse_threatglass_handles_leap_day_and_sorts(tmp_path: Path) -> None:
     df = parse_threatglass(str(log))
 
     assert tuple(df.columns) == ALERT_COLUMNS
-    assert pd.api.types.is_datetime64_any_dtype(df["Date"])
-    assert list(df.index) == [0, 1]
+    assert isinstance(df.schema["Date"], pl.Datetime)
     assert len(df) == 2
 
-    first = df.iloc[0]
-    assert _as_pydatetime(first["Date"]) == datetime(2020, 2, 29, 1, 2, 3, 123456)
+    first = df.row(0, named=True)
+    assert first["Date"] == datetime(2020, 2, 29, 1, 2, 3, 123456)
     assert first["GID"] == "1"
     assert first["SID"] == "2012811"
     assert first["Rev"] == "2"
     assert first["Description"] == "ET DNS Query"
-    assert pd.isna(first["Classification"])
+    assert first["Classification"] is None
     assert first["Priority"] == "2"
     assert first["IPsrc"] == "192.168.88.10"
-    assert pd.isna(first["Psrc"])
+    assert first["Psrc"] is None
     assert first["IPdst"] == "4.2.2.3"
-    assert pd.isna(first["Pdst"])
+    assert first["Pdst"] is None
 
-    second = df.iloc[1]
-    assert _as_pydatetime(second["Date"]) == datetime(2020, 5, 30, 19, 9, 10, 917356)
+    second = df.row(1, named=True)
+    assert second["Date"] == datetime(2020, 5, 30, 19, 9, 10, 917356)
     assert second["GID"] == "1"
     assert second["SID"] == "527"
     assert second["Rev"] == "8"
@@ -153,12 +146,11 @@ def test_parse_usma_cdx_handles_multiline_crlf_blocks(tmp_path: Path) -> None:
     df = parse_usma_cdx(log, default_year=2009)
 
     assert tuple(df.columns) == ALERT_COLUMNS
-    assert pd.api.types.is_datetime64_any_dtype(df["Date"])
-    assert list(df.index) == [0, 1]
+    assert isinstance(df.schema["Date"], pl.Datetime)
     assert len(df) == 2
 
-    first = df.iloc[0]
-    assert _as_pydatetime(first["Date"]) == datetime(2009, 11, 8, 9, 43, 9, 173299)
+    first = df.row(0, named=True)
+    assert first["Date"] == datetime(2009, 11, 8, 9, 43, 9, 173299)
     assert first["GID"] == "1"
     assert first["SID"] == "384"
     assert first["Rev"] == "5"
@@ -166,17 +158,17 @@ def test_parse_usma_cdx_handles_multiline_crlf_blocks(tmp_path: Path) -> None:
     assert first["Classification"] == "Misc activity"
     assert first["Priority"] == "3"
     assert first["IPsrc"] == "10.1.60.203"
-    assert pd.isna(first["Psrc"])
+    assert first["Psrc"] is None
     assert first["IPdst"] == "7.204.241.161"
-    assert pd.isna(first["Pdst"])
+    assert first["Pdst"] is None
 
-    second = df.iloc[1]
-    assert _as_pydatetime(second["Date"]) == datetime(2009, 11, 8, 9, 45, 54, 394828)
+    second = df.row(1, named=True)
+    assert second["Date"] == datetime(2009, 11, 8, 9, 45, 54, 394828)
     assert second["GID"] == "129"
     assert second["SID"] == "4"
     assert second["Rev"] == "1"
     assert second["Description"] == "TCP Timestamp is outside of PAWS window"
-    assert pd.isna(second["Classification"])
+    assert second["Classification"] is None
     assert second["Priority"] == "3"
     assert second["IPsrc"] == "7.204.241.161"
     assert second["Psrc"] == "25"
@@ -249,9 +241,9 @@ def test_parsers_accept_sub_1000_default_year(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    assert _as_pydatetime(parse_sotm34(sotm, default_year=500).iloc[0]["Date"]).year == 500
-    assert _as_pydatetime(parse_threatglass(tg, default_year=500).iloc[0]["Date"]).year == 500
-    assert _as_pydatetime(parse_usma_cdx(usma, default_year=500).iloc[0]["Date"]).year == 500
+    assert parse_sotm34(sotm, default_year=500)["Date"][0].year == 500
+    assert parse_threatglass(tg, default_year=500)["Date"][0].year == 500
+    assert parse_usma_cdx(usma, default_year=500)["Date"][0].year == 500
 
 
 def test_parsers_reject_malformed_ip_and_trailing_port_garbage(tmp_path: Path) -> None:
@@ -306,9 +298,9 @@ def test_parsers_reject_malformed_ip_and_trailing_port_garbage(tmp_path: Path) -
         encoding="utf-8",
     )
 
-    assert list(parse_sotm34(sotm)["SID"]) == ["100"]
-    assert list(parse_threatglass(tg)["SID"]) == ["100"]
-    assert list(parse_usma_cdx(usma)["SID"]) == ["100"]
+    assert parse_sotm34(sotm)["SID"].to_list() == ["100"]
+    assert parse_threatglass(tg)["SID"].to_list() == ["100"]
+    assert parse_usma_cdx(usma)["SID"].to_list() == ["100"]
 
 
 def test_parsers_preserve_input_order_for_identical_timestamps(tmp_path: Path) -> None:
@@ -356,9 +348,9 @@ def test_parsers_preserve_input_order_for_identical_timestamps(tmp_path: Path) -
         encoding="utf-8",
     )
 
-    assert list(parse_sotm34(sotm)["SID"]) == ["300", "100", "200"]
-    assert list(parse_threatglass(tg)["SID"]) == ["300", "100", "200"]
-    assert list(parse_usma_cdx(usma)["SID"]) == ["300", "100", "200"]
+    assert parse_sotm34(sotm)["SID"].to_list() == ["300", "100", "200"]
+    assert parse_threatglass(tg)["SID"].to_list() == ["300", "100", "200"]
+    assert parse_usma_cdx(usma)["SID"].to_list() == ["300", "100", "200"]
 
 
 def test_parse_suricata_eve_filters_non_alerts_normalizes_utc_and_preserves_ties(
@@ -393,22 +385,23 @@ def test_parse_suricata_eve_filters_non_alerts_normalizes_utc_and_preserves_ties
     df = parse_suricata_eve(eve)
 
     assert tuple(df.columns) == ALERT_COLUMNS
-    assert pd.api.types.is_datetime64_any_dtype(df["Date"])
-    assert df["Date"].dt.tz is None
+    date_dtype = df.schema["Date"]
+    assert isinstance(date_dtype, pl.Datetime)
+    assert date_dtype.time_zone is None
     assert len(df) == 3
-    assert list(df["SID"]) == ["2100483", "2000999", "2024001"]
+    assert df["SID"].to_list() == ["2100483", "2000999", "2024001"]
 
-    first = df.iloc[0]
-    assert _as_pydatetime(first["Date"]) == datetime(2026, 3, 10, 12, 0, 1)
+    first = df.row(0, named=True)
+    assert first["Date"] == datetime(2026, 3, 10, 12, 0, 1)
     assert first["GID"] == "1"
     assert first["Rev"] == "1"
-    assert pd.isna(first["Classification"])
+    assert first["Classification"] is None
     assert first["Priority"] == "3"
-    assert pd.isna(first["Psrc"])
-    assert pd.isna(first["Pdst"])
+    assert first["Psrc"] is None
+    assert first["Pdst"] is None
 
-    third = df.iloc[2]
-    assert _as_pydatetime(third["Date"]) == datetime(2026, 3, 10, 12, 0, 2, 500000)
+    third = df.row(2, named=True)
+    assert third["Date"] == datetime(2026, 3, 10, 12, 0, 2, 500000)
     assert third["SID"] == "2024001"
     assert third["Rev"] == "3"
     assert third["Description"] == "ET EXPLOIT Remote Command Execution"
@@ -441,17 +434,17 @@ def test_parse_snort3_json_supports_addr_ports_and_src_ap_formats(tmp_path: Path
 
     assert tuple(df.columns) == ALERT_COLUMNS
     assert len(df) == 2
-    assert list(df["SID"]) == ["400", "4001"]
+    assert df["SID"].to_list() == ["400", "4001"]
 
-    icmp = df.iloc[0]
-    assert _as_pydatetime(icmp["Date"]) == datetime(2026, 3, 15, 9, 29, 59)
+    icmp = df.row(0, named=True)
+    assert icmp["Date"] == datetime(2026, 3, 15, 9, 29, 59)
     assert icmp["GID"] == "116"
-    assert pd.isna(icmp["Classification"])
-    assert pd.isna(icmp["Psrc"])
-    assert pd.isna(icmp["Pdst"])
+    assert icmp["Classification"] is None
+    assert icmp["Psrc"] is None
+    assert icmp["Pdst"] is None
 
-    webapp = df.iloc[1]
-    assert _as_pydatetime(webapp["Date"]) == datetime(2026, 3, 15, 9, 30, 0, 250000)
+    webapp = df.row(1, named=True)
+    assert webapp["Date"] == datetime(2026, 3, 15, 9, 30, 0, 250000)
     assert webapp["IPsrc"] == "172.16.0.4"
     assert webapp["Psrc"] == "50500"
     assert webapp["IPdst"] == "10.10.0.80"

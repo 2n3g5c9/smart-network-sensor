@@ -104,7 +104,7 @@ uv run prek run --all-files
 - [prek](https://prek.j178.dev/): Fast Rust git-hook runner gating linting, type checking, lockfile integrity, and Jupytext sync.
 - [PyTorch](https://pytorch.org/): Deep learning framework powering the Huber-quantile and LSTM alert forecasters.
 - [JupyterLab](https://jupyter.org/) & [Jupytext](https://jupytext.readthedocs.io/): Interactive notebooks paired with clean `py:percent` Python scripts.
-- [Pandas](https://pandas.pydata.org/), [NumPy](https://numpy.org/), [scikit-learn](https://scikit-learn.org/), & [Matplotlib](https://matplotlib.org/): Data analysis, scaling/metrics, and visualization.
+- [Polars](https://pola.rs/), [NumPy](https://numpy.org/), [scikit-learn](https://scikit-learn.org/), & [Matplotlib](https://matplotlib.org/): Data analysis, scaling/metrics, and visualization.
 
 ## 📃 License
 
