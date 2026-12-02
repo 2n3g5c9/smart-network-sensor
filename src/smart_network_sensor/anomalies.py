@@ -4,7 +4,7 @@ import math
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Final
 
 import numpy as np
@@ -323,14 +323,27 @@ def summarize_meta_alerts(
     meta_alerts: pd.DataFrame,
     *,
     top_k: int = 5,
+    test_start: pd.Timestamp | datetime | None = None,
 ) -> AlertSummary:
     """Compute alert compression ratio, unique spotted hosts/ports, and top IPs."""
     _validate_positive_int(top_k, "top_k")
 
-    raw_test_alerts = len(raw_alerts) // 2
+    if test_start is None:
+        raw_test_alerts = len(raw_alerts) // 2
+    elif raw_alerts.empty:
+        raw_test_alerts = 0
+    else:
+        if "Date" not in raw_alerts.columns:
+            msg = "raw_alerts must contain a 'Date' column when test_start is provided"
+            raise ValueError(msg)
+        if not pd.api.types.is_datetime64_any_dtype(raw_alerts["Date"]):
+            msg = f"raw_alerts['Date'] must have a datetime dtype, got {raw_alerts['Date'].dtype}"
+            raise ValueError(msg)
+        raw_test_alerts = int((raw_alerts["Date"] >= pd.Timestamp(test_start)).sum())
+
     meta_alert_count = len(meta_alerts)
     compression_ratio = (
-        100.0 * (1.0 - meta_alert_count / raw_test_alerts) if raw_test_alerts > 0 else 0.0
+        max(0.0, 100.0 * (1.0 - meta_alert_count / raw_test_alerts)) if raw_test_alerts > 0 else 0.0
     )
 
     if meta_alert_count == 0:

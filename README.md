@@ -24,7 +24,7 @@
 
 ## ✍️ Foreword
 
-NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. Here are analyzed 3 public datasets, resulting in a 96–99.7% compression ratio over the number of generated alerts using an LSTM time-series forecaster and residual anomaly detection.
+NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. This repository analyzes 3 public captures (`SotM34`, `Threatglass`, and `USMA CDX`), achieving a 93.4–99.8% alert-to-episode compression ratio while retaining 100.0% of critical Priority-1 alerts using channel-independent Huber-quantile forecasting, regime-aware conformal anomaly detection, multi-scale risk scoring, and Time-Cosine episode correlation.
 
 <div align="center">
   <img width="650" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/example.png" alt="smart-network-sensor example">
@@ -65,7 +65,7 @@ Open any notebook under `notebooks/`:
 
 ## 🔧 Development
 
-Shared parsing, time-series preparation, PyTorch LSTM forecasting, anomaly detection, meta-alert aggregation, and plotting live in the typed `src/smart_network_sensor/` package (built with `uv_build`).
+Shared parsing (Snort 2 syslog/fast/full, Suricata EVE JSON, and Snort 3 `alert_json`), regular-grid time-series preparation (`ArcsinhScaler`), PyTorch quantile and LSTM forecasting, regime-aware conformal anomaly detection, multi-scale risk scoring, Time-Cosine episode correlation, and plotting live in the typed `src/smart_network_sensor/` package (built with `uv_build`).
 
 Notebooks are paired with lightweight `py:percent` scripts via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` ↔ `notebooks/*.ipynb`) to keep diffs clean and minimize review/LLM token usage while preserving rendered `.ipynb` outputs for GitHub (`.gitattributes` marks `.ipynb` as generated so PR diffs highlight the compact `.py` files). Edit the `.py` files directly or edit in JupyterLab, and sync pairs with `just sync`.
 
@@ -102,7 +102,7 @@ uv run prek run --all-files
 - [Ruff](https://docs.astral.sh/ruff/): Rust-powered Python linter and formatter from Astral.
 - [ty](https://docs.astral.sh/ty/): Rust-powered static type checker and language server from Astral.
 - [prek](https://prek.j178.dev/): Fast Rust git-hook runner gating linting, type checking, lockfile integrity, and Jupytext sync.
-- [PyTorch](https://pytorch.org/): Deep learning framework powering the LSTM alert forecaster.
+- [PyTorch](https://pytorch.org/): Deep learning framework powering the Huber-quantile and LSTM alert forecasters.
 - [JupyterLab](https://jupyter.org/) & [Jupytext](https://jupytext.readthedocs.io/): Interactive notebooks paired with clean `py:percent` Python scripts.
 - [Pandas](https://pandas.pydata.org/), [NumPy](https://numpy.org/), [scikit-learn](https://scikit-learn.org/), & [Matplotlib](https://matplotlib.org/): Data analysis, scaling/metrics, and visualization.
 

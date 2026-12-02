@@ -1,11 +1,12 @@
-"""PyTorch LSTM forecaster for multivariate NIDS alert time series."""
+"""PyTorch forecasters (LSTM and channel-independent Huber-quantile) for NIDS alert series."""
 
 import copy
+import itertools
 import math
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final, Protocol
 
 import numpy as np
 import torch
@@ -16,6 +17,10 @@ from torch import nn
 _MIN_TORCH_SEED: Final[int] = -(2**63)
 _MAX_TORCH_SEED: Final[int] = 2**64 - 1
 _FLOAT32_MAX: Final[float] = float(np.finfo(np.float32).max)
+
+
+class _InverseTransformable(Protocol):
+    def inverse_transform(self, values: Any) -> Any: ...
 
 
 def _validate_positive_int(value: int, name: str) -> None:
@@ -72,6 +77,36 @@ def _validate_device(device: str | None) -> None:
         raise ValueError(msg)
 
 
+def _validate_quantiles(quantiles: Sequence[float]) -> tuple[tuple[float, ...], int]:
+    if isinstance(quantiles, str | bytes) or len(quantiles) == 0:
+        msg = "quantiles must be a non-empty sequence of probabilities in (0, 1)"
+        raise ValueError(msg)
+
+    parsed: list[float] = []
+    for raw_q in quantiles:
+        if (
+            isinstance(raw_q, bool)
+            or not isinstance(raw_q, int | float)
+            or not math.isfinite(raw_q)
+            or not 0.0 < float(raw_q) < 1.0
+        ):
+            msg = f"quantiles values must lie strictly in (0, 1), got {raw_q!r}"
+            raise ValueError(msg)
+        parsed.append(float(raw_q))
+
+    for prev, curr in itertools.pairwise(parsed):
+        if curr <= prev:
+            msg = f"quantiles must be strictly increasing, got {tuple(parsed)!r}"
+            raise ValueError(msg)
+
+    median_indices = [idx for idx, val in enumerate(parsed) if abs(val - 0.5) < 1e-9]
+    if not median_indices:
+        msg = f"quantiles must include 0.5 for median point forecasting, got {tuple(parsed)!r}"
+        raise ValueError(msg)
+
+    return tuple(parsed), median_indices[0]
+
+
 class LSTMForecaster(nn.Module):
     """Single-layer LSTM followed by a linear projection across all SIDs."""
 
@@ -85,6 +120,37 @@ class LSTMForecaster(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         sequence_out, _ = self.lstm(x)
         return self.head(sequence_out[:, -1, :])
+
+
+class QuantileForecaster(nn.Module):
+    """Channel-independent local-mean-anchored multi-quantile linear forecaster.
+
+    Shares temporal projection weights across all SID channels to prevent cross-SID
+    overfitting on short NIDS histories, centers each window by its causal mean
+    (RevIN location shift), and sorts predicted quantiles during inference to prevent
+    quantile crossing.
+    """
+
+    def __init__(
+        self,
+        seq_len: int,
+        quantiles: Sequence[float] = (0.5, 0.9, 0.99),
+    ) -> None:
+        super().__init__()
+        _validate_positive_int(seq_len, "seq_len")
+        validated_q, median_idx = _validate_quantiles(quantiles)
+        self.seq_len = seq_len
+        self.quantiles: tuple[float, ...] = validated_q
+        self.median_index = median_idx
+        self.proj = nn.Linear(seq_len, len(validated_q))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xt = x.transpose(1, 2)
+        anchor = xt.mean(dim=-1, keepdim=True)
+        out = self.proj(xt - anchor) + anchor
+        if not self.training:
+            out = torch.sort(out, dim=-1).values
+        return out
 
 
 @dataclass(frozen=True)
@@ -111,18 +177,81 @@ class TrainingConfig:
         _validate_device(self.device)
 
 
+@dataclass(frozen=True)
+class QuantileTrainingConfig:
+    """Hyperparameters for Huberized multi-quantile forecaster training."""
+
+    quantiles: tuple[float, ...] = (0.5, 0.9, 0.99)
+    max_epochs: int = 400
+    batch_size: int = 64
+    learning_rate: float = 5e-3
+    weight_decay: float = 1e-2
+    huber_delta: float = 0.05
+    patience: int = 50
+    min_delta: float = 1e-5
+    seed: int = 42
+    device: str | None = None
+
+    def __post_init__(self) -> None:
+        validated_q, _ = _validate_quantiles(self.quantiles)
+        object.__setattr__(self, "quantiles", validated_q)
+        _validate_positive_int(self.max_epochs, "max_epochs")
+        _validate_positive_int(self.batch_size, "batch_size")
+        _validate_positive_float(self.learning_rate, "learning_rate")
+        _validate_non_negative_float(self.weight_decay, "weight_decay")
+        _validate_positive_float(self.huber_delta, "huber_delta")
+        _validate_positive_int(self.patience, "patience")
+        _validate_non_negative_float(self.min_delta, "min_delta")
+        _validate_seed(self.seed)
+        _validate_device(self.device)
+
+
 _DEFAULT_TRAINING_CONFIG: Final[TrainingConfig] = TrainingConfig()
+_DEFAULT_QUANTILE_CONFIG: Final[QuantileTrainingConfig] = QuantileTrainingConfig()
 
 
 @dataclass(frozen=True)
-class TrainingResult:
+class TrainingResult[M: nn.Module = LSTMForecaster]:
     """Trained model and epoch-level loss curves."""
 
-    model: LSTMForecaster
+    model: M
     train_losses: list[float]
     val_losses: list[float]
     epochs_run: int
     best_loss: float
+    model_name: str = "LSTM"
+    loss_name: str = "MAE Loss"
+
+
+@dataclass(frozen=True)
+class QuantileForecast:
+    """Calibrated multi-quantile forecast bundle across samples and SIDs."""
+
+    median: NDArray[np.float64]
+    quantiles: NDArray[np.float64]
+    levels: tuple[float, ...]
+
+    def level(self, q: float) -> NDArray[np.float64]:
+        """Extract the 2D ``(samples, features)`` slice for quantile level ``q``."""
+        for idx, candidate in enumerate(self.levels):
+            if abs(candidate - q) < 1e-9:
+                return self.quantiles[:, :, idx]
+        msg = f"Quantile {q!r} not found in forecast levels {self.levels!r}"
+        raise KeyError(msg)
+
+    def inverse_transform(self, scaler: _InverseTransformable) -> QuantileForecast:
+        """Map scaled quantile predictions back to raw count units without crossing."""
+        slices = [
+            np.asarray(scaler.inverse_transform(self.quantiles[:, :, idx]), dtype=np.float64)
+            for idx in range(len(self.levels))
+        ]
+        stacked = np.sort(np.stack(slices, axis=-1), axis=-1)
+        median_idx = next(i for i, q in enumerate(self.levels) if abs(q - 0.5) < 1e-9)
+        return QuantileForecast(
+            median=np.ascontiguousarray(stacked[:, :, median_idx], dtype=np.float64),
+            quantiles=np.ascontiguousarray(stacked, dtype=np.float64),
+            levels=self.levels,
+        )
 
 
 def _validate_3d_array(values: NDArray[np.float64], name: str) -> NDArray[np.float64]:
@@ -237,6 +366,18 @@ def _seeded_rng(seed: int, device: torch.device) -> Generator[None]:
             yield
 
 
+def _huber_pinball_loss(
+    preds: torch.Tensor,
+    target: torch.Tensor,
+    taus: torch.Tensor,
+    delta: float,
+) -> torch.Tensor:
+    err = target.unsqueeze(-1) - preds
+    abs_err = err.abs()
+    huber = torch.where(abs_err <= delta, 0.5 * err.pow(2) / delta, abs_err - 0.5 * delta)
+    return torch.where(err >= 0.0, taus * huber, (1.0 - taus) * huber).mean()
+
+
 def train_forecaster(
     train_x: NDArray[np.float64],
     train_y: NDArray[np.float64],
@@ -244,7 +385,7 @@ def train_forecaster(
     val_x: NDArray[np.float64] | None = None,
     val_y: NDArray[np.float64] | None = None,
     config: TrainingConfig = _DEFAULT_TRAINING_CONFIG,
-) -> TrainingResult:
+) -> TrainingResult[LSTMForecaster]:
     """Train an LSTMForecaster with L1 (MAE) loss, Adam, and early stopping."""
     tx, ty, vx, vy = _validate_training_arrays(train_x, train_y, val_x, val_y)
     device = torch.device("cpu" if config.device is None else config.device)
@@ -319,6 +460,111 @@ def train_forecaster(
         val_losses=val_losses,
         epochs_run=len(train_losses),
         best_loss=best_loss,
+        model_name="LSTM",
+        loss_name="MAE Loss",
+    )
+
+
+def train_quantile_forecaster(
+    train_x: NDArray[np.float64],
+    train_y: NDArray[np.float64],
+    *,
+    val_x: NDArray[np.float64] | None = None,
+    val_y: NDArray[np.float64] | None = None,
+    config: QuantileTrainingConfig = _DEFAULT_QUANTILE_CONFIG,
+) -> TrainingResult[QuantileForecaster]:
+    """Train a channel-independent ``QuantileForecaster`` with Huberized pinball loss."""
+    tx, ty, vx, vy = _validate_training_arrays(train_x, train_y, val_x, val_y)
+    device = torch.device("cpu" if config.device is None else config.device)
+
+    n_samples, seq_len, _ = tx.shape
+    x_train_t = _to_float32_tensor(tx, name="train_x", device=device)
+    y_train_t = _to_float32_tensor(ty, name="train_y", device=device)
+    x_val_t = _to_float32_tensor(vx, name="val_x", device=device) if vx is not None else None
+    y_val_t = _to_float32_tensor(vy, name="val_y", device=device) if vy is not None else None
+    target_device = x_train_t.device
+
+    with _seeded_rng(config.seed, target_device):
+        model = QuantileForecaster(seq_len=seq_len, quantiles=config.quantiles).to(target_device)
+        taus = torch.tensor(config.quantiles, dtype=torch.float32, device=target_device)
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=config.learning_rate,
+            weight_decay=config.weight_decay,
+        )
+
+        train_losses: list[float] = []
+        val_losses: list[float] = []
+        best_loss = float("inf")
+        best_state: dict[str, torch.Tensor] | None = None
+        stale_epochs = 0
+
+        for _ in range(config.max_epochs):
+            model.train()
+            for start in range(0, n_samples, config.batch_size):
+                end = start + config.batch_size
+                optimizer.zero_grad()
+                preds = model(x_train_t[start:end])
+                loss = _huber_pinball_loss(
+                    preds,
+                    y_train_t[start:end],
+                    taus,
+                    config.huber_delta,
+                )
+                loss.backward()
+                optimizer.step()
+
+            model.eval()
+            with torch.no_grad():
+                epoch_train_loss = float(
+                    _huber_pinball_loss(
+                        model(x_train_t), y_train_t, taus, config.huber_delta
+                    ).item()
+                )
+                if x_val_t is not None and y_val_t is not None:
+                    epoch_val_loss: float | None = float(
+                        _huber_pinball_loss(
+                            model(x_val_t), y_val_t, taus, config.huber_delta
+                        ).item()
+                    )
+                    monitored = epoch_val_loss
+                else:
+                    epoch_val_loss = None
+                    monitored = epoch_train_loss
+
+            if not math.isfinite(epoch_train_loss) or not math.isfinite(monitored):
+                if best_state is None:
+                    msg = "Training diverged with non-finite loss"
+                    raise ValueError(msg)
+                break
+
+            train_losses.append(epoch_train_loss)
+            if epoch_val_loss is not None:
+                val_losses.append(epoch_val_loss)
+
+            if best_loss - monitored > config.min_delta:
+                best_loss = monitored
+                best_state = _clone_state_dict(model)
+                stale_epochs = 0
+            else:
+                stale_epochs += 1
+                if stale_epochs >= config.patience:
+                    break
+
+        if best_state is None:
+            msg = "Training diverged with non-finite loss"
+            raise ValueError(msg)
+        model.load_state_dict(best_state)
+        model.eval()
+
+    return TrainingResult(
+        model=model,
+        train_losses=train_losses,
+        val_losses=val_losses,
+        epochs_run=len(train_losses),
+        best_loss=best_loss,
+        model_name="Quantile Forecaster",
+        loss_name="Huber Pinball Loss",
     )
 
 
@@ -359,6 +605,49 @@ def predict_forecaster(
             model.train(was_training)
 
     return np.ascontiguousarray(preds, dtype=np.float64)
+
+
+def predict_quantile_forecaster(
+    model: QuantileForecaster,
+    test_x: NDArray[np.float64],
+    *,
+    device: str | None = None,
+) -> QuantileForecast:
+    """Predict sorted multi-quantile distributions on 3D test sequences."""
+    _validate_device(device)
+    test_arr = _validate_3d_array(test_x, "test_x")
+    if test_arr.shape[1] != model.seq_len:
+        msg = (
+            f"Lookback mismatch: test_x has {test_arr.shape[1]} timesteps, expected {model.seq_len}"
+        )
+        raise ValueError(msg)
+
+    model_device = next(model.parameters()).device
+    target_device = torch.device(device) if device is not None else model_device
+    inputs = _to_float32_tensor(test_arr, name="test_x", device=target_device)
+
+    if inputs.device == model_device:
+        eval_model = model
+        was_training = model.training
+    else:
+        eval_model = copy.deepcopy(model).to(inputs.device)
+        was_training = False
+
+    try:
+        eval_model.eval()
+        with torch.no_grad():
+            q_preds = eval_model(inputs).detach().cpu().numpy()
+    finally:
+        if eval_model is model:
+            model.train(was_training)
+
+    quantiles_arr = np.ascontiguousarray(q_preds, dtype=np.float64)
+    median_arr = np.ascontiguousarray(quantiles_arr[:, :, model.median_index], dtype=np.float64)
+    return QuantileForecast(
+        median=median_arr,
+        quantiles=quantiles_arr,
+        levels=model.quantiles,
+    )
 
 
 def compute_rmse(y_true: NDArray[np.float64], y_pred: NDArray[np.float64]) -> float:
