@@ -23,7 +23,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import pandas as pd
+import polars as pl
 
 from smart_network_sensor import (
     ConformalConfig,
@@ -65,7 +65,7 @@ snort_df = parse_usma_cdx(DATA_PATH)
 snort_df.head()
 
 # %%
-snort_df.describe(include="all")
+snort_df.describe()
 
 # %% [markdown]
 # ## Data modeling
@@ -116,19 +116,23 @@ plt.show()
 q_val = predict_quantile_forecaster(result.model, split.val_x).inverse_transform(scaler)
 q_test = predict_quantile_forecaster(result.model, split.test_x).inverse_transform(scaler)
 
-val_df = pd.DataFrame(
-    scaler.inverse_transform(split.val_y),
-    columns=pd.Index(top_sids),
-    index=split.val_index,
-)
-y_df = pd.DataFrame(
-    scaler.inverse_transform(split.test_y),
-    columns=pd.Index(top_sids),
-    index=split.test_index,
-)
-y_hat_df = pd.DataFrame(q_test.median, columns=pd.Index(top_sids), index=split.test_index)
+val_true = scaler.inverse_transform(split.val_y)
+y_true = scaler.inverse_transform(split.test_y)
 
-rmse = compute_rmse(y_df.to_numpy(), q_test.median)
+val_df = pl.concat(
+    [split.val_index.alias("Date").to_frame(), pl.from_numpy(val_true, schema=top_sids)],
+    how="horizontal",
+)
+y_df = pl.concat(
+    [split.test_index.alias("Date").to_frame(), pl.from_numpy(y_true, schema=top_sids)],
+    how="horizontal",
+)
+y_hat_df = pl.concat(
+    [split.test_index.alias("Date").to_frame(), pl.from_numpy(q_test.median, schema=top_sids)],
+    how="horizontal",
+)
+
+rmse = compute_rmse(y_true, q_test.median)
 print(f"RMSE test (leak-free): {rmse:.3f} (stopped at epoch {result.epochs_run})")
 
 plot_prediction_error(y_df, y_hat_df)

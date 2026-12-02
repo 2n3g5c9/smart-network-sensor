@@ -1,22 +1,37 @@
 """Anomaly window detection and meta-alert aggregation for NIDS alerts."""
 
 import math
-from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final
 
 import numpy as np
-import pandas as pd
+import polars as pl
 
 from smart_network_sensor.timeseries import Frequency
 
-META_ALERT_COLUMNS: Final[tuple[str, ...]] = ("Date", "IPsrc", "Psrc", "IPdst", "Pdst")
-_META_INDEX_COLUMNS: Final[tuple[str, str]] = ("Description", "Priority")
+META_ALERT_COLUMNS: Final[tuple[str, ...]] = (
+    "Description",
+    "Priority",
+    "Date",
+    "IPsrc",
+    "Psrc",
+    "IPdst",
+    "Pdst",
+)
 _REQUIRED_ALERT_COLUMNS: Final[tuple[str, ...]] = (
     "Date",
-    *_META_INDEX_COLUMNS,
+    "Description",
+    "Priority",
+    "IPsrc",
+    "Psrc",
+    "IPdst",
+    "Pdst",
+)
+_STRING_ALERT_COLUMNS: Final[tuple[str, ...]] = (
+    "Description",
+    "Priority",
     "IPsrc",
     "Psrc",
     "IPdst",
@@ -25,23 +40,13 @@ _REQUIRED_ALERT_COLUMNS: Final[tuple[str, ...]] = (
 _SUMMARY_COLUMNS: Final[tuple[str, ...]] = ("IPsrc", "Psrc", "IPdst", "Pdst")
 _VALID_FREQUENCIES: Final[tuple[Frequency, ...]] = ("D", "h")
 
-type _MetaAlertRecord = tuple[
-    object,
-    object,
-    frozenset[object],
-    frozenset[object],
-    frozenset[object],
-    frozenset[object],
-    frozenset[object],
-]
-
 
 @dataclass(frozen=True)
 class AnomalyWindow:
     """Time interval where prediction residuals exceed the anomaly threshold."""
 
-    start: pd.Timestamp
-    end: pd.Timestamp
+    start: datetime
+    end: datetime
 
 
 @dataclass(frozen=True)
@@ -80,54 +85,46 @@ def _validate_positive_int(value: int, name: str) -> None:
         raise ValueError(msg)
 
 
-def _validate_forecast_frames(actual: pd.DataFrame, predicted: pd.DataFrame) -> None:
-    if not isinstance(actual.index, pd.DatetimeIndex):
-        msg = f"actual must have a DatetimeIndex, got {type(actual.index).__name__}"
+def _validate_forecast_frames(actual: pl.DataFrame, predicted: pl.DataFrame) -> None:
+    if "Date" not in actual.columns or not isinstance(actual.schema["Date"], pl.Datetime):
+        actual_dtype = actual.schema.get("Date", "missing")
+        msg = f"actual must contain a Datetime 'Date' column, got {actual_dtype}"
         raise TypeError(msg)
-    if not isinstance(predicted.index, pd.DatetimeIndex):
-        msg = f"predicted must have a DatetimeIndex, got {type(predicted.index).__name__}"
+    if "Date" not in predicted.columns or not isinstance(predicted.schema["Date"], pl.Datetime):
+        pred_dtype = predicted.schema.get("Date", "missing")
+        msg = f"predicted must contain a Datetime 'Date' column, got {pred_dtype}"
         raise TypeError(msg)
     if actual.shape != predicted.shape:
         msg = f"Shape mismatch between actual {actual.shape} and predicted {predicted.shape}"
         raise ValueError(msg)
-    if not actual.columns.equals(predicted.columns):
+    if actual.columns != predicted.columns:
         msg = (
-            f"Column mismatch between actual {list(actual.columns)!r} "
-            f"and predicted {list(predicted.columns)!r}"
+            f"Column mismatch between actual {actual.columns!r} and predicted {predicted.columns!r}"
         )
         raise ValueError(msg)
-    if not actual.index.equals(predicted.index):
-        msg = "Index mismatch between actual and predicted"
+    if not actual["Date"].equals(predicted["Date"]):
+        msg = "Date mismatch between actual and predicted"
         raise ValueError(msg)
-    if (
-        actual.index.isna().any()
-        or not actual.index.is_monotonic_increasing
-        or actual.index.has_duplicates
-    ):
-        msg = "actual index must be strictly increasing without duplicate or NaT timestamps"
-        raise ValueError(msg)
-    if actual.columns.has_duplicates or len({str(col) for col in actual.columns}) != len(
-        actual.columns
-    ):
-        msg = "actual and predicted columns must be unique"
+    dates = actual["Date"]
+    if dates.null_count() > 0 or not dates.is_sorted() or dates.n_unique() != len(dates):
+        msg = (
+            "actual 'Date' column must be strictly increasing without duplicate or null timestamps"
+        )
         raise ValueError(msg)
 
 
-def _validate_alerts_frame(alerts: pd.DataFrame) -> None:
-    if alerts.columns.has_duplicates:
-        msg = "alerts columns must be unique"
-        raise ValueError(msg)
+def _validate_alerts_frame(alerts: pl.DataFrame) -> None:
     missing = [col for col in _REQUIRED_ALERT_COLUMNS if col not in alerts.columns]
     if missing:
         msg = f"alerts is missing required columns: {', '.join(missing)}"
         raise ValueError(msg)
-    if not alerts.empty and not pd.api.types.is_datetime64_any_dtype(alerts["Date"]):
-        msg = f"alerts['Date'] must have a datetime dtype, got {alerts['Date'].dtype}"
+    if not alerts.is_empty() and not isinstance(alerts.schema["Date"], pl.Datetime):
+        msg = f"alerts['Date'] must have a datetime dtype, got {alerts.schema['Date']}"
         raise ValueError(msg)
 
 
 def _is_missing(value: object) -> bool:
-    if value is None or value is pd.NA or value is pd.NaT:
+    if value is None:
         return True
     if isinstance(value, float | np.floating):
         return math.isnan(float(value))
@@ -137,8 +134,8 @@ def _is_missing(value: object) -> bool:
 
 
 def detect_anomalies(
-    actual: pd.DataFrame,
-    predicted: pd.DataFrame,
+    actual: pl.DataFrame,
+    predicted: pl.DataFrame,
     freq: Frequency,
     *,
     sigma: float = 3.0,
@@ -149,16 +146,25 @@ def detect_anomalies(
     _validate_forecast_frames(actual, predicted)
 
     anomalies: dict[str, list[AnomalyWindow]] = {}
-    if actual.empty:
+    sid_cols = [col for col in actual.columns if col != "Date"]
+    if actual.is_empty() or not sid_cols:
         return anomalies
 
-    errors = actual.astype(np.float64).subtract(predicted.astype(np.float64))
     min_window = timedelta(hours=1) if freq == "h" else timedelta(days=1)
+    timestamps: list[datetime] = actual["Date"].to_list()
+    act_matrix = np.asarray(
+        actual.select(pl.col(sid_cols).cast(pl.Float64)).to_numpy(order="c"),
+        dtype=np.float64,
+    )
+    pred_matrix = np.asarray(
+        predicted.select(pl.col(sid_cols).cast(pl.Float64)).to_numpy(order="c"),
+        dtype=np.float64,
+    )
+    with np.errstate(invalid="ignore"):
+        residual_matrix = act_matrix - pred_matrix
 
-    timestamps: list[pd.Timestamp] = errors.index.tolist()
-    for sid in errors.columns:
-        sid_str = str(sid)
-        values = errors[sid].to_numpy(dtype=np.float64, na_value=np.nan)
+    for col_idx, sid in enumerate(sid_cols):
+        values = residual_matrix[:, col_idx]
         if np.isinf(values).any():
             continue
 
@@ -187,78 +193,76 @@ def detect_anomalies(
             sid_windows.append(AnomalyWindow(start=idx, end=end_ts))
 
         if sid_windows:
-            anomalies[sid_str] = sid_windows
+            anomalies[sid] = sid_windows
 
     return anomalies
 
 
-def _empty_meta_alerts() -> pd.DataFrame:
-    empty_index = pd.MultiIndex.from_tuples([], names=list(_META_INDEX_COLUMNS))
-    return pd.DataFrame(columns=list(META_ALERT_COLUMNS), index=empty_index)
+def _meta_alert_schema(date_dtype: pl.DataType | None = None) -> dict[str, pl.DataType]:
+    resolved_date = date_dtype if isinstance(date_dtype, pl.Datetime) else pl.Datetime("us")
+    return {
+        "Description": pl.String(),
+        "Priority": pl.String(),
+        "Date": pl.List(resolved_date),
+        "IPsrc": pl.List(pl.String()),
+        "Psrc": pl.List(pl.String()),
+        "IPdst": pl.List(pl.String()),
+        "Pdst": pl.List(pl.String()),
+    }
 
 
-def _aggregate_window_slice(subset: pd.DataFrame) -> Iterator[_MetaAlertRecord]:
-    grouped: dict[
-        tuple[object, object],
-        tuple[set[object], set[object], set[object], set[object], set[object]],
-    ] = {}
+def _empty_meta_alerts(date_dtype: pl.DataType | None = None) -> pl.DataFrame:
+    return pl.DataFrame(schema=_meta_alert_schema(date_dtype))
 
-    for date, desc, prio, ip_src, p_src, ip_dst, p_dst in zip(
-        subset["Date"],
-        subset["Description"],
-        subset["Priority"],
-        subset["IPsrc"],
-        subset["Psrc"],
-        subset["IPdst"],
-        subset["Pdst"],
-        strict=True,
-    ):
-        if _is_missing(desc) or _is_missing(prio):
-            continue
-        key = (desc, prio)
-        buckets = grouped.get(key)
-        if buckets is None:
-            buckets = (set(), set(), set(), set(), set())
-            grouped[key] = buckets
-        if not _is_missing(date):
-            buckets[0].add(date)
-        if not _is_missing(ip_src):
-            buckets[1].add(ip_src)
-        if not _is_missing(p_src):
-            buckets[2].add(p_src)
-        if not _is_missing(ip_dst):
-            buckets[3].add(ip_dst)
-        if not _is_missing(p_dst):
-            buckets[4].add(p_dst)
 
-    for (desc, prio), (dates, ip_srcs, p_srcs, ip_dsts, p_dsts) in grouped.items():
-        yield (
-            desc,
-            prio,
-            frozenset(dates),
-            frozenset(ip_srcs),
-            frozenset(p_srcs),
-            frozenset(ip_dsts),
-            frozenset(p_dsts),
+def _normalize_alerts_strings(alerts: pl.DataFrame) -> pl.DataFrame:
+    exprs: list[pl.Expr | pl.Series] = [pl.col("Date")]
+    for col in _STRING_ALERT_COLUMNS:
+        dtype = alerts.schema[col]
+        if dtype == pl.Object:
+            exprs.append(
+                pl.Series(
+                    col,
+                    [None if _is_missing(v) else str(v) for v in alerts[col].to_list()],
+                    dtype=pl.String,
+                )
+            )
+        elif dtype.is_float():
+            exprs.append(pl.col(col).fill_nan(None).cast(pl.String))
+        else:
+            exprs.append(pl.col(col).cast(pl.String))
+    return alerts.select(exprs)
+
+
+def _aggregate_window_slice(subset: pl.DataFrame) -> pl.DataFrame:
+    return (
+        subset.lazy()
+        .filter(pl.col("Description").is_not_null() & pl.col("Priority").is_not_null())
+        .group_by("Description", "Priority")
+        .agg(
+            pl.col("Date").drop_nulls().unique().sort(),
+            pl.col("IPsrc", "Psrc", "IPdst", "Pdst").drop_nulls().unique().sort(),
         )
+        .collect()
+    )
 
 
 def aggregate_meta_alerts(
-    alerts: pd.DataFrame,
+    alerts: pl.DataFrame,
     anomalies: Mapping[str, Sequence[AnomalyWindow]],
-) -> pd.DataFrame:
+) -> pl.DataFrame:
     """Aggregate raw alerts falling inside detected anomaly windows into meta-alerts."""
     _validate_alerts_frame(alerts)
-    if alerts.empty or not anomalies:
-        return _empty_meta_alerts()
+    date_dtype = alerts.schema["Date"]
+    if alerts.is_empty() or not anomalies:
+        return _empty_meta_alerts(date_dtype)
 
-    alerts_req = alerts.loc[:, list(_REQUIRED_ALERT_COLUMNS)]
+    alerts_req = _normalize_alerts_strings(alerts)
     dates = alerts_req["Date"]
-    is_sorted = bool(dates.is_monotonic_increasing)
+    is_sorted = dates.null_count() == 0 and dates.is_sorted()
 
     seen_windows: set[AnomalyWindow] = set()
-    seen_records: set[_MetaAlertRecord] = set()
-    records: list[_MetaAlertRecord] = []
+    window_frames: list[pl.DataFrame] = []
 
     for windows in anomalies.values():
         for window in windows:
@@ -272,34 +276,31 @@ def aggregate_meta_alerts(
             seen_windows.add(window)
 
             if is_sorted:
-                lo = int(dates.searchsorted(window.start, side="right"))
-                hi = int(dates.searchsorted(window.end, side="left"))
+                lo = int(dates.search_sorted(window.start, side="right"))
+                hi = int(dates.search_sorted(window.end, side="left"))
                 if lo >= hi:
                     continue
-                subset = alerts_req.iloc[lo:hi]
+                subset = alerts_req.slice(lo, hi - lo)
             else:
-                mask = (dates > window.start) & (dates < window.end)
-                if not bool(mask.any()):
+                subset = alerts_req.filter(
+                    (pl.col("Date") > window.start) & (pl.col("Date") < window.end)
+                )
+                if subset.is_empty():
                     continue
-                subset = alerts_req.loc[mask]
 
-            for record in _aggregate_window_slice(subset):
-                if record not in seen_records:
-                    seen_records.add(record)
-                    records.append(record)
+            agg_frame = _aggregate_window_slice(subset)
+            if not agg_frame.is_empty():
+                window_frames.append(agg_frame)
 
-    if not records:
-        return _empty_meta_alerts()
+    if not window_frames:
+        return _empty_meta_alerts(date_dtype)
 
-    index = pd.MultiIndex.from_tuples(
-        [(record[0], record[1]) for record in records],
-        names=list(_META_INDEX_COLUMNS),
+    return (
+        pl.concat(window_frames, how="vertical")
+        .unique(maintain_order=True)
+        .sort(["Description", "Priority"], maintain_order=True)
+        .select(list(META_ALERT_COLUMNS))
     )
-    data = {
-        col: [record[idx] for record in records]
-        for idx, col in enumerate(META_ALERT_COLUMNS, start=2)
-    }
-    return pd.DataFrame(data, index=index).sort_index()
 
 
 def _iter_non_null_strings(column: Iterable[object]) -> Iterator[str]:
@@ -313,33 +314,79 @@ def _iter_non_null_strings(column: Iterable[object]) -> Iterator[str]:
                 yield str(item)
 
 
-def _top_k_by_frequency(counts: Counter[str], top_k: int) -> list[str]:
-    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    return [value for value, _ in ranked[:top_k]]
+def _explode_non_null_strings(series: pl.Series) -> pl.Series:
+    if isinstance(series.dtype, pl.List):
+        exploded = series.explode()
+        if exploded.dtype.is_float():
+            exploded = exploded.fill_nan(None)
+        elif exploded.dtype == pl.Object:
+            return pl.Series(
+                series.name,
+                list(_iter_non_null_strings(exploded.to_list())),
+                dtype=pl.String,
+            )
+        return exploded.drop_nulls().cast(pl.String).alias(series.name)
+    if series.dtype == pl.Object:
+        return pl.Series(
+            series.name,
+            list(_iter_non_null_strings(series.to_list())),
+            dtype=pl.String,
+        )
+    if series.dtype.is_float():
+        series = series.fill_nan(None)
+    return series.drop_nulls().cast(pl.String).alias(series.name)
+
+
+def _top_k_strings(series: pl.Series, top_k: int) -> list[str]:
+    if series.is_empty():
+        return []
+    col_name = series.name
+    return (
+        series.value_counts(name="count")
+        .sort(["count", col_name], descending=[True, False])
+        .head(top_k)[col_name]
+        .to_list()
+    )
+
+
+def _summarize_hosts_and_ports(
+    frame: pl.DataFrame,
+    top_k: int,
+) -> tuple[int, int, list[str], list[str]]:
+    ip_src = _explode_non_null_strings(frame["IPsrc"])
+    ip_dst = _explode_non_null_strings(frame["IPdst"])
+    p_src = _explode_non_null_strings(frame["Psrc"])
+    p_dst = _explode_non_null_strings(frame["Pdst"])
+
+    spotted_machines = int(pl.concat([ip_src, ip_dst]).n_unique())
+    spotted_ports = int(pl.concat([p_src, p_dst]).n_unique())
+    most_aggressive = _top_k_strings(ip_src, top_k)
+    most_targeted = _top_k_strings(ip_dst, top_k)
+    return spotted_machines, spotted_ports, most_aggressive, most_targeted
 
 
 def summarize_meta_alerts(
-    raw_alerts: pd.DataFrame,
-    meta_alerts: pd.DataFrame,
+    raw_alerts: pl.DataFrame,
+    meta_alerts: pl.DataFrame,
     *,
     top_k: int = 5,
-    test_start: pd.Timestamp | datetime | None = None,
+    test_start: datetime | None = None,
 ) -> AlertSummary:
     """Compute alert compression ratio, unique spotted hosts/ports, and top IPs."""
     _validate_positive_int(top_k, "top_k")
 
     if test_start is None:
         raw_test_alerts = len(raw_alerts) // 2
-    elif raw_alerts.empty:
+    elif raw_alerts.is_empty():
         raw_test_alerts = 0
     else:
         if "Date" not in raw_alerts.columns:
             msg = "raw_alerts must contain a 'Date' column when test_start is provided"
             raise ValueError(msg)
-        if not pd.api.types.is_datetime64_any_dtype(raw_alerts["Date"]):
-            msg = f"raw_alerts['Date'] must have a datetime dtype, got {raw_alerts['Date'].dtype}"
+        if not isinstance(raw_alerts.schema["Date"], pl.Datetime):
+            msg = f"raw_alerts['Date'] must have a datetime dtype, got {raw_alerts.schema['Date']}"
             raise ValueError(msg)
-        raw_test_alerts = int((raw_alerts["Date"] >= pd.Timestamp(test_start)).sum())
+        raw_test_alerts = int((raw_alerts["Date"] >= test_start).sum())
 
     meta_alert_count = len(meta_alerts)
     compression_ratio = (
@@ -357,26 +404,15 @@ def summarize_meta_alerts(
             most_targeted_machines=[],
         )
 
-    if meta_alerts.columns.has_duplicates:
-        msg = "meta_alerts columns must be unique"
-        raise ValueError(msg)
     missing = [col for col in _SUMMARY_COLUMNS if col not in meta_alerts.columns]
     if missing:
         msg = f"meta_alerts is missing required columns: {', '.join(missing)}"
         raise ValueError(msg)
 
-    ip_src_counts = Counter(_iter_non_null_strings(meta_alerts["IPsrc"]))
-    ip_dst_counts = Counter(_iter_non_null_strings(meta_alerts["IPdst"]))
-
-    spotted_machines = len(ip_src_counts.keys() | ip_dst_counts.keys())
-    spotted_ports = len(
-        {
-            *_iter_non_null_strings(meta_alerts["Psrc"]),
-            *_iter_non_null_strings(meta_alerts["Pdst"]),
-        }
+    spotted_machines, spotted_ports, most_aggressive, most_targeted = _summarize_hosts_and_ports(
+        meta_alerts,
+        top_k,
     )
-    most_aggressive = _top_k_by_frequency(ip_src_counts, top_k)
-    most_targeted = _top_k_by_frequency(ip_dst_counts, top_k)
 
     return AlertSummary(
         raw_test_alerts=raw_test_alerts,
