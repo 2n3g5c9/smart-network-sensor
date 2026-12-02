@@ -1,0 +1,22 @@
+{
+  "LanguageServerManager": {
+    "language_servers": {
+      "ty": {
+        "version": 2,
+        "display_name": "ty (Astral)",
+        "argv": ["ty", "server"],
+        "languages": ["python"],
+        "mime_types": ["text/python", "text/x-ipython"],
+        "requires_documents_on_disk": false
+      },
+      "ruff": {
+        "version": 2,
+        "display_name": "Ruff (Astral)",
+        "argv": ["ruff", "server"],
+        "languages": ["python"],
+        "mime_types": ["text/python", "text/x-ipython"],
+        "requires_documents_on_disk": false
+      }
+    }
+  }
+}

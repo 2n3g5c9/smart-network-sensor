@@ -1,0 +1,12 @@
+{
+  "@jupyterlab/apputils-extension:themes": {
+    "theme": "Catppuccin Latte"
+  },
+  "@jupyterlab/notebook-extension:tracker": {
+    "recordTiming": true
+  },
+  "jupyter-ruff:plugin": {
+    "format-on-save": true,
+    "sort-imports": true
+  }
+}
