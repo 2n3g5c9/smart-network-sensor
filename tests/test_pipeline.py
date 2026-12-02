@@ -7,7 +7,7 @@ import jupytext.config
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
+import polars as pl
 from matplotlib.figure import Figure
 
 from smart_network_sensor import (
@@ -134,8 +134,8 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     log_path = _write_synthetic_sotm34_log(tmp_path / "synthetic_sotm34.log")
 
     snort_df = parse_sotm34(log_path, default_year=2005)
-    assert not snort_df.empty
-    assert snort_df["Date"].is_monotonic_increasing
+    assert not snort_df.is_empty()
+    assert snort_df["Date"].is_sorted()
 
     grouped_df, freq = aggregate_by_sid(snort_df)
     assert freq == "h"
@@ -143,7 +143,7 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
 
     top_df, top_sids = select_top_sids(snort_df, freq, n_sids=3)
     assert set(top_sids) == {"1001", "1002", "1003"}
-    assert list(top_df.columns) == top_sids
+    assert top_df.columns == ["Date", *top_sids]
 
     scaler, split = prepare_lstm_split(top_df, top_sids)
     assert split.train_x.ndim == 3
@@ -162,18 +162,29 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     assert math.isfinite(rmse)
     assert rmse >= 0.0
 
-    y_hat_df = pd.DataFrame(y_hat, columns=pd.Index(top_sids), index=split.test_index)
-    y_df = pd.DataFrame(y_true, columns=pd.Index(top_sids), index=split.test_index)
+    y_hat_df = pl.concat(
+        [split.test_index.alias("Date").to_frame(), pl.from_numpy(y_hat, schema=top_sids)],
+        how="horizontal",
+    )
+    y_df = pl.concat(
+        [split.test_index.alias("Date").to_frame(), pl.from_numpy(y_true, schema=top_sids)],
+        how="horizontal",
+    )
 
     anomalies = detect_anomalies(y_df, y_hat_df, freq)
     assert anomalies
     assert "1001" in anomalies
-    burst_ts = pd.Timestamp("2005-03-02 06:00:00")
+    burst_ts = datetime(2005, 3, 2, 6, 0, 0)
     assert any(window.start <= burst_ts <= window.end for window in anomalies["1001"])
 
     meta_alerts = aggregate_meta_alerts(snort_df, anomalies)
-    assert not meta_alerts.empty
-    assert ("SCAN SYN FIN", "2") in meta_alerts.index
+    assert not meta_alerts.is_empty()
+    assert (
+        "SCAN SYN FIN",
+        "2",
+    ) in set(
+        zip(meta_alerts["Description"].to_list(), meta_alerts["Priority"].to_list(), strict=True)
+    )
 
     summary = summarize_meta_alerts(snort_df, meta_alerts)
     assert summary.raw_test_alerts == len(snort_df) // 2
@@ -250,19 +261,22 @@ def test_v3_quantile_conformal_episode_pipeline(tmp_path: Path) -> None:
     q_val = predict_quantile_forecaster(q_res.model, split.val_x).inverse_transform(scaler)
     q_test = predict_quantile_forecaster(q_res.model, split.test_x).inverse_transform(scaler)
 
-    val_df = pd.DataFrame(
-        scaler.inverse_transform(split.val_y),
-        columns=pd.Index(top_sids),
-        index=split.val_index,
+    val_true = scaler.inverse_transform(split.val_y)
+    test_true = scaler.inverse_transform(split.test_y)
+    val_df = pl.concat(
+        [split.val_index.alias("Date").to_frame(), pl.from_numpy(val_true, schema=top_sids)],
+        how="horizontal",
     )
-    test_df = pd.DataFrame(
-        scaler.inverse_transform(split.test_y),
-        columns=pd.Index(top_sids),
-        index=split.test_index,
+    test_df = pl.concat(
+        [split.test_index.alias("Date").to_frame(), pl.from_numpy(test_true, schema=top_sids)],
+        how="horizontal",
     )
-    pred_df = pd.DataFrame(q_test.median, columns=pd.Index(top_sids), index=split.test_index)
+    pred_df = pl.concat(
+        [split.test_index.alias("Date").to_frame(), pl.from_numpy(q_test.median, schema=top_sids)],
+        how="horizontal",
+    )
 
-    rmse = compute_rmse(test_df.to_numpy(), q_test.median)
+    rmse = compute_rmse(test_true, q_test.median)
     assert math.isfinite(rmse)
     assert rmse >= 0.0
 
@@ -283,7 +297,7 @@ def test_v3_quantile_conformal_episode_pipeline(tmp_path: Path) -> None:
         anomalies=conformal.anomalies,
         test_start=split.test_index[0],
     )
-    assert not episodes.empty
+    assert not episodes.is_empty()
 
     ep_summary = summarize_episodes(snort_df, episodes, test_start=split.test_index[0])
     assert ep_summary.raw_test_alerts > 0

@@ -3,11 +3,11 @@
 import math
 from collections import deque
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Final, Literal
 
 import numpy as np
-import pandas as pd
+import polars as pl
 from numpy.typing import NDArray
 
 from smart_network_sensor.anomalies import (
@@ -82,37 +82,47 @@ class ConformalResult:
     """Detected anomaly windows and calibrated per-SID and global conformal p-values."""
 
     anomalies: dict[str, list[AnomalyWindow]]
-    sid_p_values: pd.DataFrame
-    global_p_values: pd.Series
-    nonconformity_scores: pd.DataFrame
+    sid_p_values: pl.DataFrame
+    global_p_values: pl.Series
+    nonconformity_scores: pl.DataFrame
 
 
 def _validate_actual_frame(
-    frame: pd.DataFrame, name: str
-) -> tuple[NDArray[np.float64], pd.DatetimeIndex]:
-    if not isinstance(frame.index, pd.DatetimeIndex):
-        msg = f"{name} must have a DatetimeIndex, got {type(frame.index).__name__}"
+    frame: pl.DataFrame, name: str
+) -> tuple[NDArray[np.float64], pl.Series, list[str]]:
+    if "Date" not in frame.columns or not isinstance(frame.schema["Date"], pl.Datetime):
+        actual_dtype = frame.schema.get("Date", "missing")
+        msg = f"{name} must contain a Datetime 'Date' column, got {actual_dtype}"
         raise TypeError(msg)
-    dt_index = frame.index
-    if dt_index.isna().any() or not dt_index.is_monotonic_increasing or dt_index.has_duplicates:
-        msg = f"{name} index must be strictly increasing without duplicate or NaT timestamps"
+    dt_series = frame["Date"]
+    if (
+        dt_series.null_count() > 0
+        or not dt_series.is_sorted()
+        or dt_series.n_unique() != len(dt_series)
+    ):
+        msg = (
+            f"{name} 'Date' column must be strictly increasing without duplicate or null timestamps"
+        )
         raise ValueError(msg)
-    if frame.columns.has_duplicates or len({str(c) for c in frame.columns}) != len(frame.columns):
-        msg = f"{name} columns must be unique"
-        raise ValueError(msg)
-    values = frame.to_numpy(dtype=np.float64, na_value=np.nan)
-    return values, dt_index
+    sid_cols = [col for col in frame.columns if col != "Date"]
+    if frame.is_empty() or not sid_cols:
+        return np.empty((len(frame), len(sid_cols)), dtype=np.float64), dt_series, sid_cols
+    values = np.asarray(
+        frame.select(pl.col(sid_cols).cast(pl.Float64)).to_numpy(order="c"),
+        dtype=np.float64,
+    )
+    return values, dt_series, sid_cols
 
 
 def _compute_upper_scores(
-    actual: pd.DataFrame,
-    predicted: pd.DataFrame | QuantileForecast,
+    actual: pl.DataFrame,
+    predicted: pl.DataFrame | QuantileForecast,
     *,
     subject: str,
 ) -> NDArray[np.float64]:
-    actual_arr, dt_index = _validate_actual_frame(actual, f"{subject}_actual")
-    if actual.empty:
-        return np.empty(actual.shape, dtype=np.float64)
+    actual_arr, dt_series, sid_cols = _validate_actual_frame(actual, f"{subject}_actual")
+    if actual.is_empty() or not sid_cols:
+        return np.empty(actual_arr.shape, dtype=np.float64)
 
     if isinstance(predicted, QuantileForecast):
         if predicted.median.shape != actual_arr.shape:
@@ -130,8 +140,9 @@ def _compute_upper_scores(
             raw_excess = np.maximum(0.0, actual_arr - q_upper)
             return np.ascontiguousarray(raw_excess / spread, dtype=np.float64)
 
-    if not isinstance(predicted.index, pd.DatetimeIndex):
-        msg = f"{subject}_predicted must have a DatetimeIndex, got {type(predicted.index).__name__}"
+    if "Date" not in predicted.columns or not isinstance(predicted.schema["Date"], pl.Datetime):
+        pred_dtype = predicted.schema.get("Date", "missing")
+        msg = f"{subject}_predicted must contain a Datetime 'Date' column, got {pred_dtype}"
         raise TypeError(msg)
     if predicted.shape != actual.shape:
         msg = (
@@ -139,21 +150,24 @@ def _compute_upper_scores(
             f"and {subject}_predicted {predicted.shape}"
         )
         raise ValueError(msg)
-    if not actual.columns.equals(predicted.columns):
+    if actual.columns != predicted.columns:
         msg = f"Column mismatch between {subject}_actual and {subject}_predicted"
         raise ValueError(msg)
-    if not dt_index.equals(predicted.index):
-        msg = f"Index mismatch between {subject}_actual and {subject}_predicted"
+    if not dt_series.equals(predicted["Date"]):
+        msg = f"Date mismatch between {subject}_actual and {subject}_predicted"
         raise ValueError(msg)
 
-    pred_arr = predicted.to_numpy(dtype=np.float64, na_value=np.nan)
+    pred_arr = np.asarray(
+        predicted.select(pl.col(sid_cols).cast(pl.Float64)).to_numpy(order="c"),
+        dtype=np.float64,
+    )
     with np.errstate(invalid="ignore"):
         raw_excess = np.maximum(0.0, actual_arr - pred_arr)
         denom = np.sqrt(np.maximum(pred_arr, 1.0))
         return np.ascontiguousarray(raw_excess / denom, dtype=np.float64)
 
 
-def _regime_id(ts: pd.Timestamp, *, freq: Frequency, enabled: bool) -> int:
+def _regime_id(ts: datetime, *, freq: Frequency, enabled: bool) -> int:
     if not enabled or freq != "h":
         return _QUIET_REGIME
     return _ACTIVE_REGIME if 8 <= ts.hour < 20 else _QUIET_REGIME
@@ -225,12 +239,12 @@ def _combine_pvalues(
 
 
 def detect_conformal_anomalies(
-    actual: pd.DataFrame,
-    predicted: pd.DataFrame | QuantileForecast,
+    actual: pl.DataFrame,
+    predicted: pl.DataFrame | QuantileForecast,
     freq: Frequency,
     *,
-    cal_actual: pd.DataFrame | None = None,
-    cal_predicted: pd.DataFrame | QuantileForecast | None = None,
+    cal_actual: pl.DataFrame | None = None,
+    cal_predicted: pl.DataFrame | QuantileForecast | None = None,
     config: ConformalConfig = _DEFAULT_CONFORMAL_CONFIG,
 ) -> ConformalResult:
     """Detect per-SID anomaly windows using causal regime-aware conformal p-values."""
@@ -240,37 +254,51 @@ def detect_conformal_anomalies(
         raise ValueError(msg)
 
     scores_test = _compute_upper_scores(actual, predicted, subject="test")
-    test_index = pd.DatetimeIndex(actual.index)
-    columns = actual.columns
+    test_dates = actual["Date"]
+    sid_cols = [col for col in actual.columns if col != "Date"]
 
-    if actual.empty or actual.shape[1] == 0:
-        empty_frame = pd.DataFrame(index=test_index, columns=columns, dtype=np.float64)
+    if actual.is_empty() or not sid_cols:
+        empty_schema: dict[str, pl.DataType] = {
+            "Date": test_dates.dtype,
+            **{col: pl.Float64() for col in sid_cols},
+        }
+        empty_frame = (
+            pl.DataFrame({"Date": test_dates})
+            if len(test_dates) > 0
+            else pl.DataFrame(schema=empty_schema)
+        )
+        global_vals = (
+            np.ones(len(test_dates), dtype=np.float64)
+            if len(test_dates) > 0
+            else np.empty(0, dtype=np.float64)
+        )
         return ConformalResult(
             anomalies={},
-            sid_p_values=empty_frame.copy(),
-            global_p_values=pd.Series(dtype=np.float64, index=test_index, name="global_p_value"),
+            sid_p_values=empty_frame,
+            global_p_values=pl.Series("global_p_value", global_vals, dtype=pl.Float64),
             nonconformity_scores=empty_frame,
         )
 
     cal_scores: NDArray[np.float64] | None = None
-    cal_index: pd.DatetimeIndex | None = None
+    cal_dates: pl.Series | None = None
     if cal_actual is not None and cal_predicted is not None:
-        if not actual.columns.equals(cal_actual.columns):
+        cal_sid_cols = [col for col in cal_actual.columns if col != "Date"]
+        if sid_cols != cal_sid_cols:
             msg = "Column mismatch between actual and cal_actual"
             raise ValueError(msg)
         cal_scores = _compute_upper_scores(cal_actual, cal_predicted, subject="cal")
-        cal_index = pd.DatetimeIndex(cal_actual.index)
+        cal_dates = cal_actual["Date"]
 
     n_test, n_sids = scores_test.shape
     p_matrix = np.ones((n_test, n_sids), dtype=np.float64)
     freeze_threshold = config.alpha if config.freeze_alpha is None else config.freeze_alpha
     min_window = timedelta(hours=1) if freq == "h" else timedelta(days=1)
-    test_timestamps = test_index.tolist()
-    cal_timestamps = cal_index.tolist() if cal_index is not None else []
+    test_timestamps: list[datetime] = test_dates.to_list()
+    cal_timestamps: list[datetime] = cal_dates.to_list() if cal_dates is not None else []
 
     anomalies: dict[str, list[AnomalyWindow]] = {}
 
-    for col_idx, sid in enumerate(columns):
+    for col_idx, sid in enumerate(sid_cols):
         pooled_buf: deque[float] = deque(maxlen=config.max_history)
         regime_bufs: dict[int, deque[float]] = {
             0: deque(maxlen=config.max_history),
@@ -321,12 +349,21 @@ def detect_conformal_anomalies(
                 pos += 1
 
         if sid_windows:
-            anomalies[str(sid)] = sid_windows
+            anomalies[sid] = sid_windows
 
     global_p = _combine_pvalues(p_matrix, config.combination)
+    date_frame = test_dates.alias("Date").to_frame()
+    sid_p_values = pl.concat(
+        [date_frame, pl.from_numpy(p_matrix, schema=sid_cols)],
+        how="horizontal",
+    )
+    nonconformity_scores = pl.concat(
+        [date_frame, pl.from_numpy(scores_test, schema=sid_cols)],
+        how="horizontal",
+    )
     return ConformalResult(
         anomalies=anomalies,
-        sid_p_values=pd.DataFrame(p_matrix, index=test_index, columns=columns),
-        global_p_values=pd.Series(global_p, index=test_index, name="global_p_value"),
-        nonconformity_scores=pd.DataFrame(scores_test, index=test_index, columns=columns),
+        sid_p_values=sid_p_values,
+        global_p_values=pl.Series("global_p_value", global_p, dtype=pl.Float64),
+        nonconformity_scores=nonconformity_scores,
     )
