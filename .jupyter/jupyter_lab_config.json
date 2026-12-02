@@ -1,0 +1,6 @@
+{
+  "LabApp": {
+    "app_settings_dir": ".jupyter",
+    "extension_manager": "readonly"
+  }
+}

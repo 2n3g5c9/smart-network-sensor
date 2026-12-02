@@ -15,6 +15,7 @@ htmlcov/
 
 # Jupyter
 .ipynb_checkpoints/
+.virtual_documents/
 
 # Editors & OS
 .idea/
