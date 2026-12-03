@@ -746,12 +746,70 @@ def test_upgraded_and_new_plotting_helpers() -> None:
     risk = score_alert_risk(alerts, freq="h")
     episodes = correlate_episodes(alerts, risk_scores=risk, test_start=dates[8])
     esc_tbl = summarize_escalation(alerts, risk_scores=risk, test_start=dates[8])
-    fig_ep = plot_episodes_overview(episodes, risk_threshold=0.52, escalation_breakdown=esc_tbl)
+    fig_ep = plot_episodes_overview(
+        episodes,
+        risk_threshold=0.52,
+        escalation_breakdown=esc_tbl,
+        test_window=(dates[6], dates[-1]),
+    )
     try:
         fig_ep.canvas.draw()
         assert len(fig_ep.axes) == 2
+        x_lo, x_hi = fig_ep.axes[0].get_xlim()
+        assert x_lo <= float(mdates.date2num(dates[6]))
+        assert x_hi >= float(mdates.date2num(dates[-1]))
     finally:
         plt.close(fig_ep)
+
+    with pytest.raises(ValueError, match="test_window"):
+        plot_episodes_overview(episodes, test_window=(dates[8], dates[8]))
+
+    # Dense episode cloud (>300 episodes) should mute background points and highlight top-10
+    dense_eps = pl.DataFrame(
+        {
+            "start_time": [datetime(2026, 1, 1) + timedelta(minutes=i * 10) for i in range(320)],
+            "end_time": [datetime(2026, 1, 1) + timedelta(minutes=i * 10 + 5) for i in range(320)],
+            "alert_count": [5 + (i % 20) for i in range(320)],
+            "priority1_count": [1 for _ in range(320)],
+            "max_risk": [0.95 - (i * 0.001) for i in range(320)],
+            "min_priority": ["1" for _ in range(320)],
+            "descriptions": [["ET CURRENT_EVENTS RedKit/Sakura Exploit"] for _ in range(320)],
+        }
+    )
+    fig_ep_dense = plot_episodes_overview(dense_eps, risk_threshold=0.70)
+    try:
+        fig_ep_dense.canvas.draw()
+        # Background collection + highlighted top-10 foreground collection
+        assert len(fig_ep_dense.axes[0].collections) >= 2
+    finally:
+        plt.close(fig_ep_dense)
+
+    # Bursty actual spike dwarfing q99 should trigger symlog so bands stay visible
+    burst_dates = _date_range(datetime(2026, 1, 1), 20)
+    burst_vals = [1.0] * 19 + [1500.0]
+    burst_df = pl.DataFrame({"Date": burst_dates, "999": burst_vals})
+    bq50 = np.full((20, 1), 1.0, dtype=np.float64)
+    bq90 = np.full((20, 1), 3.0, dtype=np.float64)
+    bq99 = np.full((20, 1), 6.0, dtype=np.float64)
+    burst_q = QuantileForecast(
+        median=bq50,
+        quantiles=np.stack([bq50, bq90, bq99], axis=-1),
+        levels=(0.5, 0.9, 0.99),
+    )
+    fig_burst_fan = plot_quantile_fan(
+        burst_df,
+        burst_q,
+        top_k=1,
+        sid_labels={"999": "SID 999: BLEEDING-EDGE Potential MySQL bot scanning for SQL server"},
+    )
+    try:
+        fig_burst_fan.canvas.draw()
+        ax_bf = fig_burst_fan.axes[0]
+        assert ax_bf.get_yscale() == "symlog"
+        assert "symlog" in ax_bf.get_title(loc="right")
+        assert "MySQL" in ax_bf.get_title(loc="left")
+    finally:
+        plt.close(fig_burst_fan)
 
     fig_ep_empty = plot_episodes_overview(episodes.head(0), risk_threshold=0.52)
     try:
@@ -807,17 +865,24 @@ def test_upgraded_and_new_plotting_helpers() -> None:
 def test_public_package_exports() -> None:
     expected = {
         "ALERT_COLUMNS",
+        "CAPTURE_PRESETS",
+        "DEFAULT_CAPTURES",
+        "DEFAULT_LSTM_CONFIG",
         "EDITORIAL_RC",
         "EPISODE_COLUMNS",
         "META_ALERT_COLUMNS",
         "PLOT_STYLE",
+        "PRIORITY_BADGE_STYLES",
         "SERIES_PALETTE",
         "THEME_COLORS",
         "AlertSummary",
         "AnomalyWindow",
         "ArcsinhScaler",
+        "CaptureBenchmarkRun",
+        "CaptureSpec",
         "ConformalConfig",
         "ConformalResult",
+        "EditorialTable",
         "EpisodeSummary",
         "FDRControl",
         "Frequency",
@@ -829,6 +894,7 @@ def test_public_package_exports() -> None:
         "QuantileTrainingConfig",
         "RiskWeights",
         "SupervisedSplit",
+        "TableAlign",
         "TrainingConfig",
         "TrainingResult",
         "add_figure_header",
@@ -836,13 +902,17 @@ def test_public_package_exports() -> None:
         "aggregate_meta_alerts",
         "apply_plot_style",
         "build_sid_labels",
+        "capture_presets_table",
         "compute_rmse",
         "configure_notebook_display",
         "correlate_episodes",
         "detect_anomalies",
         "detect_conformal_anomalies",
+        "evaluate_correlation_ablation",
         "evaluate_quantile_split",
+        "fit_capture_runs",
         "format_episodes_table",
+        "format_priority_badge",
         "parse_snort3_json",
         "parse_sotm34",
         "parse_suricata_eve",
@@ -860,6 +930,7 @@ def test_public_package_exports() -> None:
         "predict_quantile_forecaster",
         "prepare_forecast_split",
         "prepare_lstm_split",
+        "render_table",
         "resolve_data_path",
         "scale_series",
         "score_alert_risk",
@@ -868,16 +939,19 @@ def test_public_package_exports() -> None:
         "split_train_test",
         "style_ax",
         "summarize_capture",
+        "summarize_capture_config",
         "summarize_conformal",
         "summarize_episodes",
         "summarize_escalation",
+        "summarize_forecast_benchmark",
         "summarize_meta_alerts",
+        "summarize_split",
         "top_sids_table",
         "train_forecaster",
         "train_quantile_forecaster",
     }
 
-    assert len(expected) == 69
+    assert len(expected) == 85
     assert len(sns_pkg.__all__) == len(set(sns_pkg.__all__))
     assert set(sns_pkg.__all__) == expected
     for name in expected:

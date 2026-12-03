@@ -1,0 +1,2 @@
+{"timestamp": "11/15-10:02:15.100000", "gid": 1, "sid": 58100, "rev": 3, "msg": "SERVER-WEBAPP SQL Injection Attempt", "class": "Web Application Attack", "priority": 1, "src_ap": "203.0.113.77:60110", "dst_ap": "172.16.4.80:8080"}
+{"timestamp": "2026-11-15T10:02:45.900000Z", "gid": 1, "sid": 58105, "rev": 1, "msg": "SERVER-WEBAPP Outbound Credential Exfiltration", "class": "Web Application Attack", "priority": 1, "src_addr": "172.16.4.80", "src_port": 54012, "dst_addr": "203.0.113.77", "dst_port": 443}
