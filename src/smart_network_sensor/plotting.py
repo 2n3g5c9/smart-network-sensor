@@ -1,4 +1,4 @@
-"""Matplotlib 3.11 visualization helpers for NIDS alert analysis."""
+"""Matplotlib visualization helpers for NIDS alert analysis."""
 
 import math
 from collections.abc import Mapping, Sequence
@@ -10,14 +10,20 @@ import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
+from cycler import cycler
+from matplotlib.artist import Artist
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
-from matplotlib.ticker import MaxNLocator
+from matplotlib.layout_engine import ConstrainedLayoutEngine
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import FuncFormatter, MaxNLocator, PercentFormatter
 from numpy.typing import NDArray
 
 from smart_network_sensor._validation import (
     Frequency,
     is_missing,
+    truncate_text,
     validate_non_negative_int,
     validate_positive_int,
     validate_probability,
@@ -26,18 +32,228 @@ from smart_network_sensor.anomalies import AnomalyWindow
 from smart_network_sensor.conformal import ConformalResult
 from smart_network_sensor.model import QuantileForecast, TrainingResult
 
-PLOT_STYLE: Final[str] = "seaborn-v0_8-colorblind"
+THEME_COLORS: Final[dict[str, str]] = {
+    "canvas": "#FFFFFF",
+    "surface": "#F8FAFC",
+    "track": "#F1F5F9",
+    "grid": "#EEF2F6",
+    "spine": "#CBD5E1",
+    "muted": "#64748B",
+    "slate": "#334155",
+    "ink": "#0F172A",
+    "primary": "#1D4ED8",
+    "primary_mid": "#93C5FD",
+    "primary_soft": "#DBEAFE",
+    "teal": "#0F766E",
+    "highlight": "#F0FDFA",
+    "amber": "#B45309",
+    "amber_soft": "#FEF3C7",
+    "danger": "#DC2626",
+    "danger_soft": "#FEE2E2",
+    "danger_tint": "#FEF2F2",
+    "indigo": "#4F46E5",
+    "rose": "#BE123C",
+    "neutral": "#94A3B8",
+    "neutral_soft": "#CBD5E1",
+}
+
+SERIES_PALETTE: Final[tuple[str, ...]] = (
+    THEME_COLORS["primary"],
+    THEME_COLORS["teal"],
+    THEME_COLORS["amber"],
+    THEME_COLORS["indigo"],
+    THEME_COLORS["rose"],
+    "#0284C7",
+    "#7C3AED",
+    "#475569",
+)
+
 _PRIORITY_COLORS: Final[dict[str, str]] = {
-    "1": "#d55e00",
-    "2": "#e69f00",
-    "3": "#0072b2",
-    "4": "#7f7f7f",
+    "1": THEME_COLORS["danger"],
+    "2": THEME_COLORS["amber"],
+    "3": THEME_COLORS["primary"],
+    "4": THEME_COLORS["neutral"],
+}
+
+_HALO_BBOX: Final[dict[str, Any]] = {
+    "boxstyle": "round,pad=0.14",
+    "facecolor": THEME_COLORS["canvas"],
+    "edgecolor": "none",
+    "alpha": 0.88,
+}
+
+_CALLOUT_BBOX: Final[dict[str, Any]] = {
+    "boxstyle": "round,pad=0.25",
+    "facecolor": THEME_COLORS["canvas"],
+    "edgecolor": THEME_COLORS["spine"],
+    "linewidth": 0.65,
+    "alpha": 0.94,
+}
+
+_CALLOUT_ARROW: Final[dict[str, Any]] = {
+    "arrowstyle": "-",
+    "color": THEME_COLORS["muted"],
+    "lw": 0.85,
+}
+
+PLOT_RC: Final[dict[str, Any]] = {
+    "figure.facecolor": THEME_COLORS["canvas"],
+    "axes.facecolor": THEME_COLORS["canvas"],
+    "figure.dpi": 200,
+    "savefig.dpi": 200,
+    "savefig.bbox": "tight",
+    "savefig.pad_inches": 0.22,
+    "figure.figsize": (11.2, 4.5),
+    "font.family": ["sans-serif"],
+    "font.sans-serif": ["Arial", "DejaVu Sans"],
+    "text.color": THEME_COLORS["ink"],
+    "axes.labelcolor": THEME_COLORS["slate"],
+    "axes.titlecolor": THEME_COLORS["ink"],
+    "axes.titlesize": 10.2,
+    "axes.titleweight": "bold",
+    "axes.titlepad": 10,
+    "axes.labelsize": 9.3,
+    "axes.labelweight": "normal",
+    "axes.labelpad": 8,
+    "xtick.labelsize": 8.8,
+    "ytick.labelsize": 8.8,
+    "xtick.color": THEME_COLORS["slate"],
+    "ytick.color": THEME_COLORS["slate"],
+    "xtick.major.size": 0,
+    "ytick.major.size": 0,
+    "xtick.minor.size": 0,
+    "ytick.minor.size": 0,
+    "xtick.major.pad": 6,
+    "ytick.major.pad": 6,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.edgecolor": THEME_COLORS["spine"],
+    "axes.linewidth": 0.75,
+    "axes.axisbelow": True,
+    "axes.prop_cycle": cycler(color=list(SERIES_PALETTE)),
+    "grid.color": THEME_COLORS["grid"],
+    "grid.linewidth": 0.7,
+    "grid.alpha": 1.0,
+    "legend.frameon": False,
+    "legend.fontsize": 8.6,
+    "legend.title_fontsize": 8.6,
 }
 
 
 def apply_plot_style() -> None:
-    """Apply the colorblind-friendly Matplotlib theme."""
-    plt.style.use(PLOT_STYLE)
+    """Apply the project Matplotlib style configuration."""
+    plt.style.use(PLOT_RC)
+
+
+def style_ax(
+    ax: Axes,
+    *,
+    grid_axis: str | None = "y",
+    hide_left: bool = False,
+    hide_bottom: bool = False,
+) -> Axes:
+    """Apply spine, tick, and subtle grid styling to an Axes."""
+    ax.set_facecolor(THEME_COLORS["canvas"])
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_visible(not hide_left)
+    ax.spines["bottom"].set_visible(not hide_bottom)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(THEME_COLORS["spine"])
+        ax.spines[side].set_linewidth(0.75)
+    ax.tick_params(
+        axis="both",
+        which="both",
+        length=0,
+        colors=THEME_COLORS["slate"],
+        labelsize=8.8,
+        pad=6,
+    )
+    ax.xaxis.label.set_color(THEME_COLORS["slate"])
+    ax.yaxis.label.set_color(THEME_COLORS["slate"])
+    ax.set_axisbelow(True)
+    ax.grid(False, which="both")
+    if grid_axis in ("x", "y", "both"):
+        ax.grid(
+            axis=grid_axis,
+            which="major",
+            color=THEME_COLORS["grid"],
+            linewidth=0.75,
+            alpha=1.0,
+        )
+    return ax
+
+
+def add_figure_header(
+    fig: Figure,
+    title: str,
+    subtitle: str | None = None,
+    *,
+    legend_handles: Sequence[Artist] | None = None,
+    legend_ncol: int | None = None,
+    left: float = 0.012,
+    extra_top_in: float = 0.0,
+) -> None:
+    """Reserve a uniform inch-scaled header band with title, subtitle, and optional legend."""
+    fig.patch.set_facecolor(THEME_COLORS["canvas"])
+    _, fig_h = fig.get_size_inches()
+    handles = list(legend_handles) if legend_handles else []
+    has_leg = bool(handles)
+    resolved_ncol = legend_ncol if legend_ncol is not None else max(1, len(handles))
+    legend_rows = math.ceil(len(handles) / resolved_ncol) if has_leg else 0
+
+    header_in = (
+        0.40
+        + (0.26 if subtitle else 0.0)
+        + (0.08 + 0.23 * legend_rows if has_leg else 0.0)
+        + extra_top_in
+    )
+    body_top = max(0.50, 1.0 - header_in / fig_h)
+
+    engine = fig.get_layout_engine()
+    if isinstance(engine, ConstrainedLayoutEngine):
+        engine.set(rect=(0.0, 0.0, 1.0, body_top))
+
+    title_y = 1.0 - 0.04 / fig_h
+    fig.text(
+        left,
+        title_y,
+        title,
+        ha="left",
+        va="top",
+        fontsize=13.0,
+        fontweight="bold",
+        color=THEME_COLORS["ink"],
+    )
+
+    cursor_y = title_y - 0.29 / fig_h
+    if subtitle:
+        fig.text(
+            left,
+            cursor_y,
+            subtitle,
+            ha="left",
+            va="top",
+            fontsize=9.2,
+            fontweight="normal",
+            color=THEME_COLORS["muted"],
+        )
+        cursor_y -= 0.24 / fig_h
+
+    if has_leg:
+        fig.legend(
+            handles=handles,
+            loc="upper left",
+            bbox_to_anchor=(left - 0.004, cursor_y),
+            ncol=resolved_ncol,
+            frameon=False,
+            handlelength=1.4,
+            handletextpad=0.5,
+            columnspacing=1.5,
+            labelspacing=0.42,
+            borderaxespad=0.0,
+            fontsize=8.5,
+        )
 
 
 def _validate_figsize(figsize: tuple[float, float]) -> tuple[float, float]:
@@ -142,18 +358,44 @@ def _prepare_x_axis(ax: Axes, x_series: pl.Series | None, n_rows: int) -> Any:
     return x_series.to_numpy()
 
 
+def _format_concise_dates(ax: Axes, *, tz: tzinfo | None = None) -> None:
+    locator = mdates.AutoDateLocator(tz=tz, minticks=4, maxticks=8)
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator, tz=tz))
+
+
+def _format_count_tick(val: float, _pos: int) -> str:
+    if not math.isfinite(val):
+        return ""
+    if val == 0.0:
+        return "0"
+    abs_val = abs(val)
+    if abs_val >= 1.0 and abs(val - round(val)) < 1e-6:
+        return f"{round(val):,}"
+    if abs_val >= 10.0:
+        return f"{val:,.0f}"
+    if abs_val >= 1.0:
+        return f"{val:g}"
+    return f"{val:.2g}"
+
+
+def _format_count_axis(ax: Axes) -> None:
+    ax.yaxis.set_major_formatter(FuncFormatter(_format_count_tick))
+
+
 def _plot_indexed_series(
     ax: Axes,
     x_series: pl.Series | None,
     values: NDArray[np.float64],
     *,
-    title: str,
     value_cols: Sequence[str] | None = None,
     highlight_top: int | None = None,
     sid_labels: Mapping[str, str] | None = None,
     ylabel: str | None = None,
-) -> None:
+    series_color: str | None = None,
+) -> list[Artist]:
     x_vals = _prepare_x_axis(ax, x_series, values.shape[0])
+    legend_handles: list[Artist] = []
 
     if highlight_top is not None and value_cols is not None and values.ndim == 2:
         validate_positive_int(highlight_top, "highlight_top")
@@ -168,35 +410,40 @@ def _plot_indexed_series(
                 ax.plot(
                     x_vals,
                     values[:, col_idx],
-                    color="0.72",
-                    alpha=0.28,
-                    linewidth=0.8,
+                    color=THEME_COLORS["spine"],
+                    alpha=0.35,
+                    linewidth=0.75,
                     zorder=1,
                 )
-        for col_idx in top_indices:
+        for rank, col_idx in enumerate(top_indices):
             sid = value_cols[col_idx]
             label = sid_labels.get(sid, f"SID {sid}") if sid_labels else f"SID {sid}"
-            ax.plot(
-                x_vals,
-                values[:, col_idx],
-                linewidth=1.6,
-                zorder=3,
-                label=label,
-            )
-        ax.legend(
-            bbox_to_anchor=(1.01, 1.0),
-            loc="upper left",
-            fontsize="small",
-            framealpha=0.92,
+            color = SERIES_PALETTE[rank % len(SERIES_PALETTE)]
+            ax.plot(x_vals, values[:, col_idx], color=color, linewidth=1.7, alpha=0.95, zorder=3)
+            legend_handles.append(Line2D([0], [0], color=color, linewidth=2.0, label=label))
+    elif values.ndim == 1:
+        ax.plot(
+            x_vals,
+            values,
+            color=series_color or THEME_COLORS["primary"],
+            linewidth=1.7,
+            zorder=3,
         )
     else:
-        ax.plot(x_vals, values)
+        for col_idx in range(values.shape[1]):
+            color = series_color or SERIES_PALETTE[col_idx % len(SERIES_PALETTE)]
+            ax.plot(x_vals, values[:, col_idx], color=color, linewidth=1.5, alpha=0.9, zorder=3)
 
-    ax.set_title(title)
-    if x_series is not None and x_series.name:
+    if x_series is not None and isinstance(x_series.dtype, pl.Datetime):
+        if x_series.drop_nulls().n_unique() >= 2:
+            _format_concise_dates(ax, tz=_series_tzinfo(x_series))
+    elif x_series is not None and x_series.name:
         ax.set_xlabel(x_series.name)
+
     if ylabel is not None:
         ax.set_ylabel(ylabel)
+
+    return legend_handles
 
 
 def _overlay_splits_and_outages(
@@ -204,63 +451,74 @@ def _overlay_splits_and_outages(
     *,
     split_dates: Sequence[tuple[str, datetime]] | None,
     outage_spans: Sequence[tuple[datetime, datetime, str]] | None,
+    is_log: bool = False,
 ) -> None:
+    if split_dates:
+        y_lo, y_hi = ax.get_ylim()
+        if is_log and y_hi > 0.0:
+            ax.set_ylim(y_lo, y_hi * 3.0)
+        elif y_hi > y_lo:
+            ax.set_ylim(y_lo, y_lo + (y_hi - y_lo) * 1.15)
+
     if outage_spans:
         for start_ts, end_ts, caption in outage_spans:
             x0 = float(mdates.date2num(start_ts))
             x1 = float(mdates.date2num(end_ts))
             ax.axvspan(
-                x0,
-                x1,
-                facecolor="0.82",
-                alpha=0.35,
-                hatch="///",
-                edgecolor="0.60",
-                linewidth=0.6,
-                zorder=0,
+                x0, x1, facecolor=THEME_COLORS["track"], alpha=0.92, edgecolor="none", zorder=0
             )
+            for boundary in (x0, x1):
+                ax.axvline(
+                    boundary, color=THEME_COLORS["spine"], linestyle=":", linewidth=0.9, zorder=1
+                )
             ax.text(
                 0.5 * (x0 + x1),
-                0.5,
+                0.50,
                 caption,
                 transform=ax.get_xaxis_transform(),
                 ha="center",
                 va="center",
-                fontsize="small",
-                color="0.25",
-                bbox={"boxstyle": "round,pad=0.25", "facecolor": "white", "alpha": 0.85},
+                fontsize=8.4,
+                fontweight="normal",
+                style="italic",
+                color=THEME_COLORS["muted"],
+                zorder=4,
             )
 
     if split_dates:
         for name, ts in split_dates:
             x_pos = float(mdates.date2num(ts))
-            ax.axvline(x_pos, color="0.22", linestyle="--", linewidth=1.1, zorder=4)
-            ax.text(
+            ax.axvline(
                 x_pos,
-                0.96,
-                f" {name} →",
-                transform=ax.get_xaxis_transform(),
+                color=THEME_COLORS["slate"],
+                linestyle=(0, (4, 3)),
+                linewidth=1.05,
+                alpha=0.75,
+                zorder=4,
+            )
+            ax.annotate(
+                f"{name} →",
+                xy=(x_pos, 0.97),
+                xycoords=ax.get_xaxis_transform(),
+                xytext=(5, 0),
+                textcoords="offset points",
                 ha="left",
                 va="top",
-                fontsize="small",
+                fontsize=8.4,
                 fontweight="bold",
-                color="0.20",
-                bbox={"boxstyle": "round,pad=0.18", "facecolor": "white", "alpha": 0.85},
+                color=THEME_COLORS["slate"],
+                zorder=5,
+                bbox=_HALO_BBOX,
             )
-
-
-def _format_concise_dates(ax: Axes) -> None:
-    locator = mdates.AutoDateLocator()
-    ax.xaxis.set_major_locator(locator)
-    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
 
 
 def plot_sid_timeseries(
     df: pl.DataFrame,
     *,
     title: str,
+    subtitle: str | None = None,
     log_scale: bool = True,
-    figsize: tuple[float, float] = (16.0, 4.0),
+    figsize: tuple[float, float] = (11.6, 4.9),
     ylabel: str | None = None,
     highlight_top: int | None = None,
     sid_labels: Mapping[str, str] | None = None,
@@ -283,13 +541,12 @@ def plot_sid_timeseries(
             msg = "Cannot apply log scale when data has no positive values"
             raise ValueError(msg)
 
-    fig, ax = plt.subplots(figsize=validated_figsize)
+    fig, ax = plt.subplots(figsize=validated_figsize, constrained_layout=True)
     try:
-        _plot_indexed_series(
+        handles = _plot_indexed_series(
             ax,
             x_series,
             values,
-            title=title,
             value_cols=value_cols,
             highlight_top=highlight_top,
             sid_labels=sid_labels,
@@ -297,9 +554,34 @@ def plot_sid_timeseries(
         )
         if log_scale:
             ax.set_yscale("log")
-        _overlay_splits_and_outages(ax, split_dates=split_dates, outage_spans=outage_spans)
-        if highlight_top is not None:
-            fig.tight_layout()
+        _format_count_axis(ax)
+        _overlay_splits_and_outages(
+            ax, split_dates=split_dates, outage_spans=outage_spans, is_log=log_scale
+        )
+        style_ax(ax, grid_axis="y", hide_left=True)
+
+        resolved_subtitle = subtitle
+        if resolved_subtitle is None:
+            scale_txt = "Log scale" if log_scale else "Linear scale"
+            if highlight_top is not None and values.ndim == 2:
+                shown = min(highlight_top, values.shape[1])
+                other = values.shape[1] - shown
+                if other > 0:
+                    resolved_subtitle = (
+                        f"Top {shown} highest-volume signatures highlighted against "
+                        f"{other} other SIDs ({scale_txt.lower()})"
+                    )
+                else:
+                    resolved_subtitle = f"Top {shown} monitored signatures ({scale_txt.lower()})"
+            else:
+                n_cols = values.shape[1] if values.ndim == 2 else 1
+                unit = "signature" if n_cols == 1 else "signatures"
+                resolved_subtitle = f"{n_cols} monitored {unit} ({scale_txt.lower()})"
+
+        legend_ncol = 2 if len(handles) >= 3 else max(1, len(handles))
+        add_figure_header(
+            fig, title, resolved_subtitle, legend_handles=handles or None, legend_ncol=legend_ncol
+        )
     except Exception:
         plt.close(fig)
         raise
@@ -309,10 +591,10 @@ def plot_sid_timeseries(
 def plot_training_history(
     result: TrainingResult[Any],
     *,
-    figsize: tuple[float, float] = (16.0, 4.0),
+    figsize: tuple[float, float] = (11.2, 4.4),
     mark_best: bool = False,
 ) -> Figure:
-    """Plot model training (and optional validation) loss curves."""
+    """Plot model training (and optional validation) loss curves with best-epoch callout."""
     validated_figsize = _validate_figsize(figsize)
     if len(result.train_losses) == 0:
         msg = "result.train_losses must not be empty"
@@ -336,29 +618,91 @@ def plot_training_history(
             )
             raise ValueError(msg)
 
-    fig, ax = plt.subplots(figsize=validated_figsize)
+    epochs = np.arange(1, len(train_losses) + 1, dtype=np.int64)
+
+    fig, ax = plt.subplots(figsize=validated_figsize, constrained_layout=True)
     try:
-        ax.plot(train_losses, label="train")
+        ax.plot(epochs, train_losses, color=THEME_COLORS["primary"], linewidth=2.0, zorder=3)
+        handles: list[Artist] = [
+            Line2D([0], [0], color=THEME_COLORS["primary"], linewidth=2.2, label="Train loss"),
+        ]
         if val_losses is not None:
-            ax.plot(val_losses, label="val")
+            ax.plot(epochs, val_losses, color=THEME_COLORS["teal"], linewidth=2.2, zorder=4)
+            handles.append(
+                Line2D([0], [0], color=THEME_COLORS["teal"], linewidth=2.2, label="Validation loss")
+            )
+
+        subtitle = f"Stopped at epoch {result.epochs_run} ({result.loss_name})"
         if mark_best:
             monitored = val_losses if val_losses is not None else train_losses
             best_idx = int(np.argmin(monitored))
+            best_epoch = best_idx + 1
             best_val = float(monitored[best_idx])
             series_name = "val" if val_losses is not None else "train"
-            ax.axvline(
-                best_idx,
-                color="crimson",
-                linestyle=":",
-                linewidth=1.3,
-                label=f"best {series_name} (epoch {best_idx + 1}, loss={best_val:.4f})",
+            subtitle = (
+                f"Stopped at epoch {result.epochs_run} | "
+                f"Best {series_name} at epoch {best_epoch} "
+                f"({result.loss_name} = {best_val:.4f})"
             )
-            ax.scatter([best_idx], [best_val], color="crimson", s=36, zorder=5)
-        ax.set_title(f"{result.model_name} Training Loss (stopped at epoch {result.epochs_run})")
+
+            ax.axvline(
+                best_epoch,
+                color=THEME_COLORS["danger"],
+                linestyle=(0, (4, 3)),
+                linewidth=1.1,
+                alpha=0.82,
+                zorder=2,
+            )
+            ax.scatter(
+                [best_epoch],
+                [best_val],
+                color=THEME_COLORS["danger"],
+                s=64,
+                edgecolors=THEME_COLORS["canvas"],
+                linewidths=1.4,
+                zorder=6,
+            )
+
+            y_lo, y_hi = ax.get_ylim()
+            y_span = max(1e-9, y_hi - y_lo)
+            ax.set_ylim(y_lo - 0.04 * y_span, y_hi + 0.12 * y_span)
+            rel_x = (best_epoch - 1) / max(1, len(epochs) - 1)
+            rel_y = (best_val - y_lo) / y_span
+            dx = -14 if rel_x > 0.62 else 14
+            ha = "right" if rel_x > 0.62 else "left"
+            dy = -18 if rel_y > 0.72 else 16
+            va = "top" if rel_y > 0.72 else "bottom"
+            if val_losses is not None and dy > 0:
+                other_val = float(train_losses[best_idx])
+                if best_val < other_val <= best_val + 0.30 * y_span:
+                    dy = 36
+            ax.annotate(
+                f"Best {series_name} (epoch {best_epoch})\n{best_val:.4f}",
+                xy=(best_epoch, best_val),
+                xytext=(dx, dy),
+                textcoords="offset points",
+                ha=ha,
+                va=va,
+                fontsize=8.3,
+                fontweight="bold",
+                color=THEME_COLORS["danger"],
+                zorder=7,
+                bbox=_HALO_BBOX,
+                arrowprops={
+                    "arrowstyle": "-",
+                    "color": THEME_COLORS["danger"],
+                    "lw": 0.9,
+                    "alpha": 0.75,
+                },
+            )
+
         ax.set_xlabel("Epoch")
         ax.set_ylabel(result.loss_name)
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-        ax.legend()
+        style_ax(ax, grid_axis="y", hide_left=True)
+        add_figure_header(
+            fig, f"{result.model_name} Training Loss", subtitle, legend_handles=handles
+        )
     except Exception:
         plt.close(fig)
         raise
@@ -374,7 +718,7 @@ def plot_quantile_fan(
     sid_labels: Mapping[str, str] | None = None,
     anomalies: Mapping[str, Sequence[AnomalyWindow]] | None = None,
     ylabel: str | None = None,
-    figsize: tuple[float, float] = (16.0, 6.8),
+    figsize: tuple[float, float] = (12.0, 6.8),
 ) -> Figure:
     """Plot multi-quantile forecast intervals (q50/q90/q99) vs. actuals for key SIDs."""
     validated_figsize = _validate_figsize(figsize)
@@ -408,7 +752,12 @@ def plot_quantile_fan(
     n_panels = len(selected_sids)
     ncols = 1 if n_panels == 1 else 2
     nrows = math.ceil(n_panels / ncols)
-    fig, axes_raw = plt.subplots(nrows, ncols, figsize=validated_figsize, squeeze=False)
+    fig, axes_raw = plt.subplots(
+        nrows, ncols, figsize=validated_figsize, squeeze=False, constrained_layout=True
+    )
+    engine = fig.get_layout_engine()
+    if isinstance(engine, ConstrainedLayoutEngine):
+        engine.set(h_pad=0.14, w_pad=0.10)
     axes_flat = axes_raw.ravel()
 
     upper_indices = [idx for idx, level in enumerate(forecast.levels) if level > 0.5]
@@ -429,42 +778,41 @@ def plot_quantile_fan(
             q_top = forecast.quantiles[:, col_idx, q_top_idx]
 
             ax.fill_between(
-                x_vals,
-                q50,
-                q_mid,
-                color="#56b4e9",
-                alpha=0.25,
-                label=f"q50-q{q_mid_lvl}",
+                x_vals, q50, q_mid, color=THEME_COLORS["primary_mid"], alpha=0.38, lw=0, zorder=1
             )
             if q_top_idx != q_mid_idx:
                 ax.fill_between(
                     x_vals,
                     q_mid,
                     q_top,
-                    color="#0072b2",
-                    alpha=0.14,
-                    label=f"q{q_mid_lvl}-q{q_top_lvl}",
+                    color=THEME_COLORS["primary_soft"],
+                    alpha=0.72,
+                    lw=0,
+                    zorder=1,
                 )
+            ax.plot(x_vals, q_top, color=THEME_COLORS["primary_mid"], lw=0.75, alpha=0.75, zorder=2)
             ax.plot(
                 x_vals,
                 q50,
-                color="#0072b2",
-                linestyle="--",
-                linewidth=1.3,
-                label="q50 forecast",
+                color=THEME_COLORS["primary"],
+                linestyle=(0, (4, 3)),
+                lw=1.35,
+                zorder=3,
             )
-            ax.plot(x_vals, y_act, color="0.15", linewidth=1.4, label="actual")
+            ax.plot(x_vals, y_act, color=THEME_COLORS["ink"], lw=1.35, zorder=4)
 
             exceed = np.isfinite(y_act) & np.isfinite(q_top) & (y_act > q_top)
-            if bool(exceed.any()):
+            n_exceed = int(exceed.sum())
+            if n_exceed > 0:
                 x_arr = np.asarray(x_vals, dtype=object)
                 ax.scatter(
                     x_arr[exceed],
                     y_act[exceed],
-                    color="#d55e00",
+                    color=THEME_COLORS["danger"],
                     s=24,
+                    edgecolors=THEME_COLORS["canvas"],
+                    linewidths=0.75,
                     zorder=5,
-                    label=f"actual > q{q_top_lvl}",
                 )
 
             if anomalies and sid in anomalies:
@@ -472,32 +820,99 @@ def plot_quantile_fan(
                     ax.axvspan(
                         float(mdates.date2num(win.start)),
                         float(mdates.date2num(win.end)),
-                        color="#d55e00",
-                        alpha=0.12,
+                        color=THEME_COLORS["danger"],
+                        alpha=0.11,
+                        linewidth=0,
                         zorder=0,
                     )
 
             panel_title = sid_labels.get(sid, f"SID {sid}") if sid_labels else f"SID {sid}"
-            ax.set_title(panel_title, fontsize="medium")
-            act_max = float(np.nanmax(y_act)) if np.isfinite(y_act).any() else 0.0
-            top_max = float(np.nanmax(q_top)) if np.isfinite(q_top).any() else 0.0
+            ax.set_title(
+                truncate_text(panel_title, 46),
+                loc="left",
+                fontsize=9.5,
+                fontweight="bold",
+                color=THEME_COLORS["slate"],
+                pad=8,
+            )
+
+            if n_exceed > 0:
+                ax.set_title(
+                    f"{n_exceed} > q{q_top_lvl}",
+                    loc="right",
+                    fontsize=8.3,
+                    fontweight="bold",
+                    color=THEME_COLORS["danger"],
+                    pad=8,
+                )
+
+            finite_act = y_act[np.isfinite(y_act)]
+            finite_top = q_top[np.isfinite(q_top)]
+            act_max = float(np.max(finite_act)) if finite_act.size > 0 else 0.0
+            top_max = float(np.max(finite_top)) if finite_top.size > 0 else 0.0
             if top_max > max(act_max * 4.0, 20.0):
                 ax.set_yscale("symlog", linthresh=1.0)
-            if ylabel is not None:
+            _format_count_axis(ax)
+
+            if ylabel is not None and panel_idx % ncols == 0:
                 ax.set_ylabel(ylabel)
-            if x_series is not None and isinstance(x_series.dtype, pl.Datetime):
-                _format_concise_dates(ax)
-            if panel_idx == 0:
-                ax.legend(loc="upper right", fontsize="x-small", framealpha=0.9)
+            if (
+                x_series is not None
+                and isinstance(x_series.dtype, pl.Datetime)
+                and x_series.drop_nulls().n_unique() >= 2
+            ):
+                _format_concise_dates(ax, tz=_series_tzinfo(x_series))
+            style_ax(ax, grid_axis="y", hide_left=True)
 
         for unused_idx in range(n_panels, len(axes_flat)):
             axes_flat[unused_idx].set_visible(False)
 
-        fig.suptitle(
-            "Probabilistic Quantile Forecasts vs. Actual Counts (Top Exceedance SIDs)",
-            fontsize="large",
+        handles: list[Artist] = [
+            Line2D([0], [0], color=THEME_COLORS["ink"], lw=1.6, label="Actual count"),
+            Line2D(
+                [0],
+                [0],
+                color=THEME_COLORS["primary"],
+                linestyle=(0, (4, 3)),
+                lw=1.5,
+                label="q50 forecast",
+            ),
+            Patch(
+                facecolor=THEME_COLORS["primary_mid"],
+                alpha=0.45,
+                label=f"q50\u2013q{q_mid_lvl} band",
+            ),
+        ]
+        if q_top_idx != q_mid_idx:
+            handles.append(
+                Patch(
+                    facecolor=THEME_COLORS["primary_soft"],
+                    edgecolor=THEME_COLORS["primary_mid"],
+                    lw=0.7,
+                    label=f"q{q_mid_lvl}\u2013q{q_top_lvl} band",
+                )
+            )
+        handles.append(
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                linestyle="None",
+                markersize=5.6,
+                markerfacecolor=THEME_COLORS["danger"],
+                markeredgecolor=THEME_COLORS["canvas"],
+                markeredgewidth=0.9,
+                label=f"Actual > q{q_top_lvl}",
+            )
         )
-        fig.tight_layout()
+
+        unit = "signature" if n_panels == 1 else "signatures"
+        add_figure_header(
+            fig,
+            "Quantile Forecasts vs. Actual Counts",
+            f"Top {n_panels} exceedance {unit} with prediction intervals over the test window",
+            legend_handles=handles,
+        )
     except Exception:
         plt.close(fig)
         raise
@@ -544,7 +959,7 @@ def plot_anomalies(
     actual: pl.DataFrame,
     anomalies: Mapping[str, Sequence[AnomalyWindow]],
     *,
-    figsize: tuple[float, float] = (16.0, 4.0),
+    figsize: tuple[float, float] = (11.6, 4.9),
     global_p_values: pl.Series | None = None,
     alpha: float = 0.02,
     freq: Frequency | None = None,
@@ -565,13 +980,12 @@ def plot_anomalies(
         msg = "freq must be provided when global_p_values is supplied"
         raise ValueError(msg)
 
-    fig, ax = plt.subplots(figsize=validated_figsize)
+    fig, ax = plt.subplots(figsize=validated_figsize, constrained_layout=True)
     try:
-        _plot_indexed_series(
+        handles = _plot_indexed_series(
             ax,
             x_series,
             values,
-            title="Anomaly detection on NIDS alerts",
             value_cols=value_cols,
             highlight_top=highlight_top,
             sid_labels=sid_labels,
@@ -579,30 +993,50 @@ def plot_anomalies(
         )
         if log_scale:
             ax.set_yscale("symlog", linthresh=1.0)
+        _format_count_axis(ax)
 
         if global_p_values is not None and freq is not None:
             g_spans = _global_anomaly_spans(x_series, global_p_values, alpha, freq)
-            for idx, (xmin, xmax) in enumerate(g_spans):
+            for xmin, xmax in g_spans:
+                ax.axvspan(xmin, xmax, color=THEME_COLORS["danger"], alpha=0.13, lw=0, zorder=0)
                 ax.axvspan(
                     xmin,
                     xmax,
-                    color="crimson",
-                    alpha=0.18,
-                    zorder=0,
-                    label=f"Sensor-wide p <= {alpha:g}" if idx == 0 else None,
+                    ymin=0.968,
+                    ymax=1.0,
+                    color=THEME_COLORS["danger"],
+                    alpha=0.78,
+                    lw=0,
+                    zorder=5,
                 )
-            if g_spans and highlight_top is not None:
-                ax.legend(
-                    bbox_to_anchor=(1.01, 1.0),
-                    loc="upper left",
-                    fontsize="small",
-                    framealpha=0.92,
+            handles.append(
+                Patch(
+                    facecolor=THEME_COLORS["danger_soft"],
+                    edgecolor=THEME_COLORS["danger"],
+                    lw=0.7,
+                    label=f"Sensor-wide p ≤ {alpha:g}",
                 )
+            )
+            win_unit = "window" if len(g_spans) == 1 else "windows"
+            subtitle = (
+                f"Shaded bands show sensor-wide anomalies (p ≤ {alpha:g}), "
+                f"{len(g_spans)} {win_unit} detected"
+            )
         else:
             for xmin, xmax in spans:
-                ax.axvspan(xmin, xmax, color="red", alpha=0.1)
-        if highlight_top is not None:
-            fig.tight_layout()
+                ax.axvspan(xmin, xmax, color=THEME_COLORS["danger"], alpha=0.12, lw=0, zorder=0)
+            win_unit = "window" if len(spans) == 1 else "windows"
+            subtitle = f"Shaded bands show per-SID anomaly windows ({len(spans)} {win_unit})"
+
+        style_ax(ax, grid_axis="y", hide_left=True)
+        legend_ncol = 2 if len(handles) >= 3 else max(1, len(handles))
+        add_figure_header(
+            fig,
+            "Anomaly Detection on NIDS Alerts",
+            subtitle,
+            legend_handles=handles or None,
+            legend_ncol=legend_ncol,
+        )
     except Exception:
         plt.close(fig)
         raise
@@ -613,7 +1047,7 @@ def plot_conformal_pvalues(
     result: ConformalResult,
     *,
     alpha: float = 0.02,
-    figsize: tuple[float, float] = (16.0, 4.0),
+    figsize: tuple[float, float] = (11.4, 4.5),
     annotate_top: int = 0,
     sid_labels: Mapping[str, str] | None = None,
 ) -> Figure:
@@ -630,25 +1064,49 @@ def plot_conformal_pvalues(
         msg = "result.sid_p_values must contain a 'Date' column aligned with global_p_values"
         raise ValueError(msg)
 
+    alpha_f = float(alpha)
     pvals = np.clip(
         np.asarray(result.global_p_values.cast(pl.Float64).to_numpy(), dtype=np.float64),
         1e-12,
         1.0,
     )
-    fig, ax = plt.subplots(figsize=validated_figsize)
+    n_flagged = int(np.sum(np.isfinite(pvals) & (pvals <= alpha_f)))
+
+    fig, ax = plt.subplots(figsize=validated_figsize, constrained_layout=True)
     try:
         dates_s = result.sid_p_values["Date"]
         _plot_indexed_series(
-            ax,
-            dates_s,
-            pvals,
-            title="Calibrated Conformal Sensor p-values",
-        )
-        ax.axhline(
-            float(alpha), color="crimson", linestyle="--", linewidth=1.2, label=f"alpha={alpha:g}"
+            ax, dates_s, pvals, ylabel="Conformal p-value", series_color=THEME_COLORS["primary"]
         )
         ax.set_yscale("log")
-        ax.set_ylabel("Conformal p-value")
+
+        finite_p = pvals[np.isfinite(pvals)]
+        min_p = float(np.min(finite_p)) if finite_p.size > 0 else alpha_f
+        y_bottom = max(1e-13, min(min_p * 0.25, alpha_f * 0.05))
+        ax.set_ylim(y_bottom, 2.6)
+
+        ax.axhspan(y_bottom, alpha_f, color=THEME_COLORS["danger_tint"], alpha=0.95, lw=0, zorder=0)
+        ax.axhline(
+            alpha_f,
+            color=THEME_COLORS["danger"],
+            linestyle=(0, (4, 3)),
+            lw=1.2,
+            alpha=0.9,
+            zorder=2,
+        )
+        ax.text(
+            0.992,
+            alpha_f * 1.45,
+            f"\u03b1 = {alpha_f:g} threshold",
+            transform=ax.get_yaxis_transform(),
+            ha="right",
+            va="bottom",
+            fontsize=8.3,
+            fontweight="bold",
+            color=THEME_COLORS["danger"],
+            zorder=5,
+            bbox=_HALO_BBOX,
+        )
 
         if annotate_top > 0:
             sid_cols = [col for col in result.sid_p_values.columns if col != "Date"]
@@ -657,7 +1115,7 @@ def plot_conformal_pvalues(
                 s_mat = result.nonconformity_scores.select(sid_cols).to_numpy()
                 dates_list = dates_s.to_list()
                 min_sep = max(1, len(pvals) // 12)
-                candidate_idx = [int(i) for i in np.argsort(pvals) if pvals[i] <= alpha]
+                candidate_idx = [int(i) for i in np.argsort(pvals) if pvals[i] <= alpha_f]
                 chosen: list[int] = []
                 for idx in candidate_idx:
                     if all(abs(idx - prev) >= min_sep for prev in chosen):
@@ -665,31 +1123,150 @@ def plot_conformal_pvalues(
                         if len(chosen) >= annotate_top:
                             break
                 chosen.sort()
-                offsets = [(8, 18), (8, 34), (-110, 22)]
+
+                x_lo, x_hi = ax.get_xlim()
+                x_span = max(1e-9, x_hi - x_lo)
+                log_lo = math.log10(y_bottom)
+                log_span = max(1e-9, math.log10(alpha_f) - log_lo)
+
                 for rank, idx in enumerate(chosen):
                     row_p = np.where(s_mat[idx] > 0.0, p_mat[idx], 1.0)
-                    best_col = int(np.argmin(row_p))
-                    sid = sid_cols[best_col]
+                    sid = sid_cols[int(np.argmin(row_p))]
                     desc = sid_labels.get(sid, f"SID {sid}") if sid_labels else f"SID {sid}"
-                    if len(desc) > 34:
-                        desc = f"{desc[:33].rstrip()}…"
-                    dx, dy = offsets[rank % len(offsets)]
-                    ax.scatter([dates_list[idx]], [pvals[idx]], color="crimson", s=28, zorder=5)
+                    desc = truncate_text(desc, 36)
+
+                    pt_x = float(mdates.date2num(dates_list[idx]))
+                    pt_y = float(pvals[idx])
+                    rel_x = (pt_x - x_lo) / x_span
+                    rel_y = (math.log10(pt_y) - log_lo) / log_span
+
+                    on_right = rel_x > 0.58
+                    dx = -14 if on_right else 14
+                    ha = "right" if on_right else "left"
+                    up_tiers = (16, 48, 22)
+                    down_tiers = (-22, -46, -26)
+                    if rel_y > 0.65:
+                        dy = down_tiers[rank % len(down_tiers)]
+                        va = "top"
+                    else:
+                        dy = up_tiers[rank % len(up_tiers)]
+                        va = "bottom"
+
+                    ax.scatter(
+                        [dates_list[idx]],
+                        [pt_y],
+                        color=THEME_COLORS["danger"],
+                        s=46,
+                        edgecolors=THEME_COLORS["canvas"],
+                        linewidths=1.3,
+                        zorder=6,
+                    )
                     ax.annotate(
                         desc,
-                        xy=(dates_list[idx], float(pvals[idx])),
+                        xy=(dates_list[idx], pt_y),
                         xytext=(dx, dy),
                         textcoords="offset points",
-                        fontsize="x-small",
-                        bbox={"boxstyle": "round,pad=0.2", "facecolor": "white", "alpha": 0.88},
-                        arrowprops={"arrowstyle": "->", "color": "0.35", "lw": 0.9},
+                        ha=ha,
+                        va=va,
+                        fontsize=8.0,
+                        fontweight="normal",
+                        color=THEME_COLORS["ink"],
+                        zorder=7,
+                        bbox=_CALLOUT_BBOX,
+                        arrowprops=_CALLOUT_ARROW,
                     )
 
-        ax.legend(loc="lower left")
+        style_ax(ax, grid_axis="y", hide_left=True)
+        bucket_unit = "bucket" if len(pvals) == 1 else "buckets"
+        add_figure_header(
+            fig,
+            "Conformal Sensor p-Values",
+            (
+                f"Shaded region marks sensor-wide anomalies (p ≤ {alpha_f:g}, "
+                f"{n_flagged} of {len(pvals)} test {bucket_unit} flagged)"
+            ),
+        )
     except Exception:
         plt.close(fig)
         raise
     return fig
+
+
+def _plot_escalation_bars(ax_bar: Axes, escalation_breakdown: pl.DataFrame) -> None:
+    triggers = escalation_breakdown["Trigger"].to_list()
+    counts_bar = escalation_breakdown["Alerts"].to_numpy()
+    shares = escalation_breakdown["Share of Test (%)"].to_numpy() / 100.0
+
+    y_positions: list[float] = []
+    sep_y: float | None = None
+    cursor = 0.0
+    for idx, trig in enumerate(triggers):
+        lower = trig.lower()
+        if sep_y is None and idx > 0 and ("union" in lower or "suppressed" in lower):
+            sep_y = cursor - 0.15
+            cursor += 0.42
+        y_positions.append(cursor)
+        cursor += 1.0
+    y_arr = np.asarray(y_positions, dtype=np.float64)
+
+    colors = [
+        THEME_COLORS["danger"]
+        if "union" in t.lower()
+        else (THEME_COLORS["neutral"] if "suppressed" in t.lower() else THEME_COLORS["primary"])
+        for t in triggers
+    ]
+    bar_h = 0.56
+    ax_bar.barh(
+        y_arr, np.ones_like(shares), height=bar_h, color=THEME_COLORS["track"], lw=0, zorder=1
+    )
+    ax_bar.barh(y_arr, np.clip(shares, 0.0, 1.0), height=bar_h, color=colors, lw=0, zorder=2)
+    if sep_y is not None:
+        ax_bar.axhline(sep_y, color=THEME_COLORS["spine"], linestyle=":", lw=0.85, zorder=2)
+
+    for y_val, cnt, share, trig in zip(y_arr, counts_bar, shares, triggers, strict=True):
+        label_txt = f"{int(cnt):,} ({share * 100.0:.1f}%)"
+        is_total = "union" in trig.lower()
+        if share >= 0.56:
+            ax_bar.text(
+                min(float(share), 1.0) - 0.025,
+                float(y_val),
+                label_txt,
+                ha="right",
+                va="center",
+                fontsize=8.1,
+                fontweight="bold",
+                color=THEME_COLORS["canvas"],
+                zorder=4,
+            )
+        else:
+            ax_bar.text(
+                float(share) + 0.025,
+                float(y_val),
+                label_txt,
+                ha="left",
+                va="center",
+                fontsize=8.1,
+                fontweight="bold" if is_total else "normal",
+                color=THEME_COLORS["danger"] if is_total else THEME_COLORS["slate"],
+                zorder=4,
+            )
+
+    ax_bar.set_yticks(y_arr)
+    ax_bar.set_yticklabels(triggers, color=THEME_COLORS["ink"])
+    ax_bar.set_ylim(float(y_arr[-1]) + 0.55, -0.55)
+    ax_bar.set_xlim(0.0, 1.02)
+    ax_bar.set_xticks([0.0, 0.25, 0.50, 0.75, 1.0])
+    ax_bar.xaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=0))
+    ax_bar.set_xlabel("Share of test alerts")
+    ax_bar.set_title(
+        "Escalation Breakdown",
+        loc="left",
+        fontsize=10.0,
+        fontweight="bold",
+        color=THEME_COLORS["slate"],
+        pad=8,
+    )
+    style_ax(ax_bar, grid_axis="x", hide_left=True, hide_bottom=True)
 
 
 def plot_episodes_overview(
@@ -697,7 +1274,7 @@ def plot_episodes_overview(
     *,
     risk_threshold: float = 0.52,
     escalation_breakdown: pl.DataFrame | None = None,
-    figsize: tuple[float, float] = (16.0, 4.5),
+    figsize: tuple[float, float] = (12.4, 4.9),
 ) -> Figure:
     """Plot correlated episode timeline vs. risk alongside optional escalation breakdown."""
     validated_figsize = _validate_figsize(figsize)
@@ -708,24 +1285,36 @@ def plot_episodes_overview(
             1,
             2,
             figsize=validated_figsize,
-            gridspec_kw={"width_ratios": [2.2, 1.0]},
+            gridspec_kw={"width_ratios": [1.85, 1.0]},
+            constrained_layout=True,
         )
+        engine = fig.get_layout_engine()
+        if isinstance(engine, ConstrainedLayoutEngine):
+            engine.set(w_pad=0.14)
     else:
-        fig, ax_ep = plt.subplots(figsize=validated_figsize)
+        fig, ax_ep = plt.subplots(figsize=validated_figsize, constrained_layout=True)
         ax_bar = None
 
     try:
-        ax_ep.set_title("Correlated Attack Episodes (Timeline, Risk, & Size)")
-        ax_ep.set_xlabel("Episode Start")
-        ax_ep.set_ylabel("Max Alert Risk")
+        ax_ep.set_title(
+            "Episode Timeline & Peak Risk",
+            loc="left",
+            fontsize=10.0,
+            fontweight="bold",
+            color=THEME_COLORS["slate"],
+            pad=8,
+        )
+        ax_ep.set_ylabel("Max alert risk")
         ax_ep.axhline(
             risk_threshold,
-            color="0.35",
-            linestyle="--",
-            linewidth=1.0,
-            label=f"risk threshold ({risk_threshold:.2f})",
+            color=THEME_COLORS["muted"],
+            linestyle=(0, (4, 3)),
+            lw=1.05,
+            alpha=0.85,
+            zorder=2,
         )
 
+        legend_handles: list[Artist] = []
         if episodes.is_empty():
             ax_ep.text(
                 0.5,
@@ -734,89 +1323,245 @@ def plot_episodes_overview(
                 transform=ax_ep.transAxes,
                 ha="center",
                 va="center",
+                fontsize=9.3,
+                color=THEME_COLORS["muted"],
             )
-            ax_ep.set_ylim(0.0, 1.05)
+            ax_ep.set_ylim(0.0, 1.08)
+            ax_ep.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+            subtitle = (
+                f"No correlated episodes in test window (risk threshold = {risk_threshold:.2f})"
+            )
         else:
+            n_eps = len(episodes)
+            point_alpha = 0.44 if n_eps > 300 else (0.66 if n_eps > 80 else 0.82)
+            edge_lw = 0.45 if n_eps > 300 else 0.8
+            size_base = 18.0 if n_eps > 300 else 28.0
+            size_scale = 24.0 if n_eps > 300 else 36.0
+
             prios = episodes["min_priority"].cast(pl.String).fill_null("4")
-            for prio in ("1", "2", "3", "4"):
+            for prio in ("4", "3", "2", "1"):
                 sub = episodes.filter(prios == prio)
                 if sub.is_empty():
                     continue
                 counts = sub["alert_count"].cast(pl.Float64).to_numpy()
-                sizes = 28.0 + 36.0 * np.log1p(counts)
+                sizes = size_base + size_scale * np.log1p(counts)
                 ax_ep.scatter(
                     sub["start_time"].to_list(),
                     sub["max_risk"].to_numpy(),
                     s=sizes,
                     color=_PRIORITY_COLORS[prio],
-                    alpha=0.72,
-                    edgecolors="white",
-                    linewidths=0.6,
-                    label=f"Min Priority {prio} ({len(sub)})",
-                    zorder=4 if prio == "1" else 3,
+                    alpha=point_alpha,
+                    edgecolors=THEME_COLORS["canvas"],
+                    linewidths=edge_lw,
+                    zorder=5 if prio == "1" else (4 if prio == "2" else 3),
                 )
 
-            # Annotate top 2 highest-risk episodes inside plot bounds
+            for prio in ("1", "2", "3", "4"):
+                cnt_p = int((prios == prio).sum())
+                if cnt_p > 0:
+                    legend_handles.append(
+                        Line2D(
+                            [0],
+                            [0],
+                            marker="o",
+                            linestyle="None",
+                            markersize=6.8,
+                            markerfacecolor=_PRIORITY_COLORS[prio],
+                            markeredgecolor=THEME_COLORS["canvas"],
+                            markeredgewidth=1.0,
+                            label=f"Min Priority {prio} ({cnt_p:,})",
+                        )
+                    )
+
+            ax_ep.set_ylim(0.0, 1.24)
+            ax_ep.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+            if episodes["start_time"].drop_nulls().n_unique() >= 2:
+                _format_concise_dates(ax_ep, tz=_series_tzinfo(episodes["start_time"]))
+
+            ax_ep.text(
+                0.012,
+                risk_threshold - 0.025,
+                f"Risk threshold = {risk_threshold:.2f}",
+                transform=ax_ep.get_yaxis_transform(),
+                ha="left",
+                va="top",
+                fontsize=8.0,
+                fontweight="normal",
+                color=THEME_COLORS["muted"],
+                zorder=6,
+                bbox=_HALO_BBOX,
+            )
+
             x_min, x_max = ax_ep.get_xlim()
             x_span = max(1e-9, x_max - x_min)
+            headroom_ys = (1.16, 1.04)
             for idx, row in enumerate(episodes.head(2).iter_rows(named=True)):
                 descs = row.get("descriptions") or []
-                snippet = str(descs[0]) if descs else "Episode"
-                if len(snippet) > 30:
-                    snippet = f"{snippet[:29].rstrip()}…"
+                snippet = truncate_text(str(descs[0]) if descs else "Episode", 32)
                 cnt_val = int(row["alert_count"])
                 unit = "alert" if cnt_val == 1 else "alerts"
                 label = f"{snippet} ({cnt_val:,} {unit})"
                 ep_x = float(mdates.date2num(row["start_time"]))
-                rel_x = (ep_x - x_min) / x_span
-                on_right = rel_x > 0.55
-                dx = -10 if on_right else 10
-                ha = "right" if on_right else "left"
-                dy = 14 if idx == 0 else -22
+                ep_y = float(row["max_risk"])
+                on_right = (ep_x - x_min) / x_span > 0.52
+
+                if ep_y >= 0.65:
+                    target_x = ep_x - 0.04 * x_span if on_right else ep_x + 0.04 * x_span
+                    target_x = min(max(target_x, x_min + 0.02 * x_span), x_max - 0.02 * x_span)
+                    xy_pt: tuple[Any, float] = (ep_x, ep_y)
+                    xytext: tuple[float, float] = (target_x, headroom_ys[idx])
+                    textcoords = "data"
+                    va = "center"
+                else:
+                    dx = -12.0 if on_right else 12.0
+                    dy = 16.0 if ep_y < 0.4 else -18.0
+                    xy_pt = (row["start_time"], ep_y)
+                    xytext = (dx, dy)
+                    textcoords = "offset points"
+                    va = "bottom" if dy > 0 else "top"
+
                 ax_ep.annotate(
                     label,
-                    xy=(row["start_time"], float(row["max_risk"])),
-                    xytext=(dx, dy),
-                    textcoords="offset points",
-                    ha=ha,
-                    fontsize="x-small",
-                    zorder=6,
-                    bbox={"boxstyle": "round,pad=0.2", "facecolor": "white", "alpha": 0.92},
-                    arrowprops={"arrowstyle": "->", "color": "0.35", "lw": 0.8},
+                    xy=xy_pt,
+                    xytext=xytext,
+                    textcoords=textcoords,
+                    ha="right" if on_right else "left",
+                    va=va,
+                    fontsize=7.9,
+                    fontweight="normal",
+                    color=THEME_COLORS["ink"],
+                    zorder=7,
+                    bbox=_CALLOUT_BBOX,
+                    arrowprops=_CALLOUT_ARROW,
                 )
 
-            ax_ep.set_ylim(0.0, 1.15)
-            _format_concise_dates(ax_ep)
-        ax_ep.legend(loc="lower left", fontsize="x-small", framealpha=0.9)
+            ep_unit = "episode" if n_eps == 1 else "episodes"
+            subtitle = (
+                f"{n_eps:,} correlated {ep_unit} | Bubble size scales with log(alert count) | "
+                f"Dashed line: risk threshold ({risk_threshold:.2f})"
+            )
+
+        style_ax(ax_ep, grid_axis="y", hide_left=True)
 
         if ax_bar is not None and escalation_breakdown is not None:
-            triggers = escalation_breakdown["Trigger"].to_list()
-            counts_bar = escalation_breakdown["Alerts"].to_numpy()
-            shares = escalation_breakdown["Share of Test (%)"].to_numpy()
-            y_pos = np.arange(len(triggers))
-            colors = [
-                "#d55e00"
-                if "union" in t.lower()
-                else ("0.68" if "suppressed" in t.lower() else "#0072b2")
-                for t in triggers
-            ]
-            ax_bar.barh(y_pos, counts_bar, color=colors, alpha=0.85)
-            ax_bar.set_yticks(y_pos, labels=triggers, fontsize="small")
-            ax_bar.invert_yaxis()
-            ax_bar.set_xlabel("Test Alerts")
-            ax_bar.set_title("Escalation Breakdown")
-            max_bar = float(np.max(counts_bar)) if counts_bar.size > 0 else 1.0
-            ax_bar.set_xlim(0.0, max(1.0, max_bar * 1.38))
-            for idx, (cnt, pct) in enumerate(zip(counts_bar, shares, strict=True)):
-                ax_bar.text(
-                    float(cnt) + max_bar * 0.02,
-                    idx,
-                    f"{int(cnt):,} ({float(pct):.1f}%)",
-                    va="center",
-                    fontsize="x-small",
+            _plot_escalation_bars(ax_bar, escalation_breakdown)
+
+        header_title = (
+            "Correlated Attack Episodes & Escalation Breakdown"
+            if has_breakdown
+            else "Correlated Attack Episodes"
+        )
+        add_figure_header(fig, header_title, subtitle, legend_handles=legend_handles or None)
+    except Exception:
+        plt.close(fig)
+        raise
+    return fig
+
+
+def plot_forecast_benchmark(
+    forecast_bench: pl.DataFrame,
+    *,
+    figsize: tuple[float, float] = (12.0, 4.7),
+) -> Figure:
+    """Plot test RMSE across captures for each model and baseline."""
+    validated_figsize = _validate_figsize(figsize)
+    required = {
+        "Capture",
+        "Freq",
+        "Quantile RMSE",
+        "Persistence RMSE",
+        "Train Median RMSE",
+        "LSTM RMSE",
+    }
+    missing = required - set(forecast_bench.columns)
+    if forecast_bench.is_empty() or missing:
+        msg = (
+            f"forecast_bench must be non-empty with columns {sorted(required)}, "
+            f"missing {sorted(missing)}"
+        )
+        raise ValueError(msg)
+
+    n_captures = len(forecast_bench)
+    fig, axes_raw = plt.subplots(
+        1, n_captures, figsize=validated_figsize, squeeze=False, constrained_layout=True
+    )
+    engine = fig.get_layout_engine()
+    if isinstance(engine, ConstrainedLayoutEngine):
+        engine.set(w_pad=0.12)
+    axes_flat = axes_raw.ravel()
+
+    model_cols = ["Quantile RMSE", "Persistence RMSE", "Train Median RMSE", "LSTM RMSE"]
+    short_labels = ["Quantile", "Persistence\ny(t\u22121)", "Train\nMedian", "LSTM"]
+    bar_colors = [
+        THEME_COLORS["teal"],
+        THEME_COLORS["neutral"],
+        THEME_COLORS["neutral_soft"],
+        THEME_COLORS["amber"],
+    ]
+    freq_names = {"h": "Hourly", "D": "Daily", "d": "Daily"}
+
+    try:
+        x_pos = np.arange(len(model_cols), dtype=np.float64)
+        for idx, (ax, row) in enumerate(
+            zip(axes_flat, forecast_bench.iter_rows(named=True), strict=True)
+        ):
+            vals = [float(row[col]) for col in model_cols]
+            q_rmse, pers_rmse = vals[0], vals[1]
+            skill_pct = 100.0 * (1.0 - q_rmse / pers_rmse) if pers_rmse > 0.0 else 0.0
+
+            ax.bar(x_pos, vals, width=0.56, color=bar_colors, lw=0, zorder=3)
+
+            top_y = max(max(vals) * 1.20, 1e-6)
+            ax.set_ylim(0.0, top_y)
+            for bar_i, val in enumerate(vals):
+                is_winner = bar_i == 0
+                ax.text(
+                    float(x_pos[bar_i]),
+                    val + top_y * 0.025,
+                    f"{val:.2f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8.6,
+                    fontweight="bold" if is_winner else "normal",
+                    color=THEME_COLORS["teal"] if is_winner else THEME_COLORS["slate"],
+                    zorder=5,
                 )
 
-        fig.tight_layout()
+            freq_str = freq_names.get(str(row["Freq"]), str(row["Freq"]))
+            ax.set_title(
+                f"{row['Capture']} ({freq_str})",
+                loc="left",
+                fontsize=9.8,
+                fontweight="bold",
+                color=THEME_COLORS["slate"],
+                pad=8,
+            )
+            ax.set_title(
+                f"{skill_pct:+.1f}% vs. y(t\u22121)",
+                loc="right",
+                fontsize=8.3,
+                fontweight="bold",
+                color=THEME_COLORS["teal"] if skill_pct >= 0.0 else THEME_COLORS["amber"],
+                pad=8,
+            )
+            ax.set_xticks(x_pos)
+            ax.set_xticklabels(short_labels)
+            if idx == 0:
+                ax.set_ylabel("Test RMSE (per-SID avg)")
+            style_ax(ax, grid_axis="y", hide_left=True)
+
+        handles: list[Artist] = [
+            Patch(facecolor=THEME_COLORS["teal"], label="QuantileForecaster"),
+            Patch(facecolor=THEME_COLORS["neutral"], label="Persistence y(t\u22121)"),
+            Patch(facecolor=THEME_COLORS["neutral_soft"], label="Train Median"),
+            Patch(facecolor=THEME_COLORS["amber"], label="LSTMForecaster"),
+        ]
+        add_figure_header(
+            fig,
+            "Huber-Quantile Forecaster vs. Baselines & LSTM",
+            "Test RMSE across NIDS captures (lower is better)",
+            legend_handles=handles,
+        )
     except Exception:
         plt.close(fig)
         raise

@@ -133,7 +133,7 @@ print(
 # %%
 plot_sid_timeseries(
     top_snort_df,
-    title=f"Top {len(top_sids)} causal SIDs (hourly counts, log scale)",
+    title=f"Top {len(top_sids)} Causal SIDs Over Time (USMA CDX)",
     ylabel=ylabel,
     highlight_top=5,
     sid_labels=sid_labels,
