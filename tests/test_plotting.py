@@ -19,15 +19,21 @@ from smart_network_sensor.conformal import ConformalConfig, detect_conformal_ano
 from smart_network_sensor.correlation import correlate_episodes, score_alert_risk
 from smart_network_sensor.model import LSTMForecaster, QuantileForecast, TrainingResult
 from smart_network_sensor.plotting import (
+    EDITORIAL_RC,
     PLOT_STYLE,
+    SERIES_PALETTE,
+    THEME_COLORS,
+    add_figure_header,
     apply_plot_style,
     plot_anomalies,
     plot_conformal_pvalues,
     plot_episodes_overview,
+    plot_forecast_benchmark,
     plot_prediction_error,
     plot_quantile_fan,
     plot_sid_timeseries,
     plot_training_history,
+    style_ax,
 )
 from smart_network_sensor.reporting import summarize_escalation
 
@@ -81,21 +87,31 @@ def _make_training_result(
     )
 
 
-def test_apply_plot_style_applies_colorblind_theme_cleanly() -> None:
-    assert PLOT_STYLE == "seaborn-v0_8-colorblind"
-    assert PLOT_STYLE in plt.style.available
+def _fig_texts(fig: Figure) -> list[str]:
+    return [text.get_text() for text in fig.texts]
+
+
+def test_apply_plot_style_applies_editorial_theme_cleanly() -> None:
+    assert PLOT_STYLE == "editorial"
+    assert len(SERIES_PALETTE) >= 5
+    assert THEME_COLORS["canvas"] == "#FFFFFF"
 
     original_cycle = plt.rcParams["axes.prop_cycle"]
-    original_facecolor = plt.rcParams["patch.facecolor"]
-    expected_style = plt.style.library[PLOT_STYLE]
+    original_dpi = plt.rcParams["figure.dpi"]
+    original_top_spine = plt.rcParams["axes.spines.top"]
 
     with plt.rc_context():
         apply_plot_style()
-        for key, expected_value in expected_style.items():
-            assert plt.rcParams[key] == expected_value
+        rc_view = cast(dict[str, Any], plt.rcParams)
+        for key, expected_value in EDITORIAL_RC.items():
+            if key == "figure.figsize":
+                assert list(rc_view[key]) == pytest.approx(list(expected_value))
+            else:
+                assert rc_view[key] == expected_value
 
     assert plt.rcParams["axes.prop_cycle"] == original_cycle
-    assert plt.rcParams["patch.facecolor"] == original_facecolor
+    assert plt.rcParams["figure.dpi"] == original_dpi
+    assert plt.rcParams["axes.spines.top"] == original_top_spine
 
 
 def test_plot_sid_timeseries_log_and_linear_scales() -> None:
@@ -118,11 +134,12 @@ def test_plot_sid_timeseries_log_and_linear_scales() -> None:
         assert isinstance(fig_log, Figure)
         fig_log.canvas.draw()
         ax = fig_log.axes[0]
-        assert ax.get_title() == "Timeseries per SID (logarithmic scale)"
+        assert "Timeseries per SID (logarithmic scale)" in _fig_texts(fig_log)
         assert ax.get_yscale() == "log"
-        assert ax.get_xlabel() == "Date"
+        assert not ax.spines["top"].get_visible()
+        assert not ax.spines["right"].get_visible()
         assert len(ax.lines) == 2
-        assert ax.get_legend() is None
+        assert not fig_log.legends
         assert tuple(fig_log.get_size_inches()) == pytest.approx((12.0, 3.5))
     finally:
         plt.close(fig_log)
@@ -137,10 +154,10 @@ def test_plot_sid_timeseries_log_and_linear_scales() -> None:
         assert isinstance(fig_linear, Figure)
         fig_linear.canvas.draw()
         ax = fig_linear.axes[0]
-        assert ax.get_title() == "Linear Series"
+        assert "Linear Series" in _fig_texts(fig_linear)
         assert ax.get_yscale() == "linear"
         assert len(ax.lines) == 1
-        assert tuple(fig_linear.get_size_inches()) == pytest.approx((16.0, 4.0))
+        assert tuple(fig_linear.get_size_inches()) == pytest.approx((11.6, 4.9))
     finally:
         plt.close(fig_linear)
 
@@ -263,21 +280,25 @@ def test_plot_training_history_with_and_without_validation_losses() -> None:
         assert isinstance(fig_val, Figure)
         fig_val.canvas.draw()
         ax = fig_val.axes[0]
-        assert "3" in ax.get_title()
-        assert ax.get_title() == "LSTM Training Loss (stopped at epoch 3)"
+        header_texts = _fig_texts(fig_val)
+        assert "LSTM Training Loss" in header_texts
+        assert any("epoch 3" in text for text in header_texts)
         assert ax.get_xlabel() == "Epoch"
         assert ax.get_ylabel() == "MAE Loss"
         assert all(float(tick).is_integer() for tick in ax.get_xticks())
         assert len(ax.lines) == 2
+        np.testing.assert_allclose(np.asarray(ax.lines[0].get_xdata(), dtype=np.float64), [1, 2, 3])
         np.testing.assert_allclose(
             np.asarray(ax.lines[0].get_ydata(), dtype=np.float64), [0.5, 0.3, 0.2]
         )
         np.testing.assert_allclose(
             np.asarray(ax.lines[1].get_ydata(), dtype=np.float64), [0.55, 0.35, 0.25]
         )
-        legend = ax.get_legend()
-        assert legend is not None
-        assert [text.get_text() for text in legend.get_texts()] == ["train", "val"]
+        assert len(fig_val.legends) == 1
+        assert [text.get_text() for text in fig_val.legends[0].get_texts()] == [
+            "Train loss",
+            "Validation loss",
+        ]
         assert tuple(fig_val.get_size_inches()) == pytest.approx((10.0, 3.0))
     finally:
         plt.close(fig_val)
@@ -292,15 +313,14 @@ def test_plot_training_history_with_and_without_validation_losses() -> None:
         assert isinstance(fig_train, Figure)
         fig_train.canvas.draw()
         ax = fig_train.axes[0]
-        assert "2" in ax.get_title()
+        assert any("epoch 2" in text for text in _fig_texts(fig_train))
         assert all(float(tick).is_integer() for tick in ax.get_xticks())
         assert len(ax.lines) == 1
         np.testing.assert_allclose(
             np.asarray(ax.lines[0].get_ydata(), dtype=np.float64), [0.4, 0.25]
         )
-        legend = ax.get_legend()
-        assert legend is not None
-        assert [text.get_text() for text in legend.get_texts()] == ["train"]
+        assert len(fig_train.legends) == 1
+        assert [text.get_text() for text in fig_train.legends[0].get_texts()] == ["Train loss"]
     finally:
         plt.close(fig_train)
 
@@ -335,9 +355,8 @@ def test_plot_prediction_error_renders_absolute_residuals() -> None:
         assert isinstance(fig, Figure)
         fig.canvas.draw()
         ax = fig.axes[0]
-        assert ax.get_title() == "Prediction Error"
-        assert ax.get_xlabel() == "Date"
-        assert ax.get_legend() is None
+        assert "Prediction Error" in _fig_texts(fig)
+        assert not fig.legends
         assert len(ax.lines) == 2
         np.testing.assert_allclose(
             np.asarray(ax.lines[0].get_ydata(), dtype=np.float64), [0.5, 3.0, 1.0, 0.0]
@@ -396,8 +415,7 @@ def test_plot_anomalies_draws_shaded_spans_and_supports_empty_mapping() -> None:
         assert isinstance(fig, Figure)
         fig.canvas.draw()
         ax = fig.axes[0]
-        assert ax.get_title() == "Anomaly detection on NIDS alerts"
-        assert ax.get_xlabel() == "Date"
+        assert "Anomaly Detection on NIDS Alerts" in _fig_texts(fig)
         assert len(ax.lines) == 2
         assert len(ax.patches) == 2
         line_x = np.asarray(ax.convert_xunits(ax.lines[0].get_xdata()), dtype=np.float64)
@@ -410,7 +428,7 @@ def test_plot_anomalies_draws_shaded_spans_and_supports_empty_mapping() -> None:
             assert patch.get_x() + patch.get_width() == pytest.approx(expected_end)
             assert patch.get_x() == pytest.approx(float(line_x[start_idx]))
             assert patch.get_x() + patch.get_width() == pytest.approx(float(line_x[end_idx]))
-            assert patch.get_alpha() == pytest.approx(0.1)
+            assert patch.get_alpha() == pytest.approx(0.12)
         assert tuple(fig.get_size_inches()) == pytest.approx((12.0, 4.0))
     finally:
         plt.close(fig)
@@ -420,7 +438,7 @@ def test_plot_anomalies_draws_shaded_spans_and_supports_empty_mapping() -> None:
         assert isinstance(fig_empty, Figure)
         fig_empty.canvas.draw()
         ax = fig_empty.axes[0]
-        assert ax.get_title() == "Anomaly detection on NIDS alerts"
+        assert "Anomaly Detection on NIDS Alerts" in _fig_texts(fig_empty)
         assert len(ax.lines) == 2
         assert len(ax.patches) == 0
     finally:
@@ -468,7 +486,7 @@ def test_tz_aware_datetime_with_null_renders_across_frame_plotters() -> None:
     fig_err = plot_prediction_error(actual, predicted)
     try:
         fig_err.canvas.draw()
-        assert fig_err.axes[0].get_title() == "Prediction Error"
+        assert "Prediction Error" in _fig_texts(fig_err)
     finally:
         plt.close(fig_err)
 
@@ -626,9 +644,8 @@ def test_upgraded_and_new_plotting_helpers() -> None:
         fig_ts.canvas.draw()
         ax = fig_ts.axes[0]
         assert ax.get_ylabel() == "Alerts / hour"
-        legend = ax.get_legend()
-        assert legend is not None
-        assert len(legend.get_texts()) == 2
+        assert len(fig_ts.legends) == 1
+        assert len(fig_ts.legends[0].get_texts()) == 2
     finally:
         plt.close(fig_ts)
 
@@ -636,9 +653,9 @@ def test_upgraded_and_new_plotting_helpers() -> None:
     fig_hist = plot_training_history(res, mark_best=True)
     try:
         fig_hist.canvas.draw()
-        legend = fig_hist.axes[0].get_legend()
-        assert legend is not None
-        assert any("best val" in t.get_text() for t in legend.get_texts())
+        assert len(fig_hist.legends) == 1
+        assert any("Best val" in t for t in _fig_texts(fig_hist))
+        assert any("Best val" in t.get_text() for t in fig_hist.axes[0].texts)
     finally:
         plt.close(fig_hist)
 
@@ -742,13 +759,60 @@ def test_upgraded_and_new_plotting_helpers() -> None:
     finally:
         plt.close(fig_ep_empty)
 
+    bench_df = pl.DataFrame(
+        [
+            {
+                "Capture": "SotM34",
+                "Freq": "h",
+                "Quantile RMSE": 5.69,
+                "Persistence RMSE": 7.07,
+                "Train Median RMSE": 6.12,
+                "LSTM RMSE": 5.81,
+            },
+            {
+                "Capture": "Threatglass",
+                "Freq": "D",
+                "Quantile RMSE": 11.37,
+                "Persistence RMSE": 14.13,
+                "Train Median RMSE": 12.24,
+                "LSTM RMSE": 13.44,
+            },
+        ]
+    )
+    fig_bench = plot_forecast_benchmark(bench_df)
+    try:
+        fig_bench.canvas.draw()
+        assert len(fig_bench.axes) == 2
+        assert len(fig_bench.legends) == 1
+        assert fig_bench.axes[0].get_title(loc="left") == "SotM34 · Hourly"
+        assert fig_bench.axes[1].get_title(loc="left") == "Threatglass · Daily"
+    finally:
+        plt.close(fig_bench)
+
+    with pytest.raises(ValueError, match="forecast_bench"):
+        plot_forecast_benchmark(bench_df.head(0))
+
+    fig_style, ax_style = plt.subplots(constrained_layout=True)
+    try:
+        style_ax(ax_style, grid_axis="x", hide_left=True, hide_bottom=True)
+        add_figure_header(fig_style, "Custom Title", "Custom subtitle")
+        fig_style.canvas.draw()
+        assert not ax_style.spines["left"].get_visible()
+        assert not ax_style.spines["bottom"].get_visible()
+        assert "Custom Title" in _fig_texts(fig_style)
+    finally:
+        plt.close(fig_style)
+
 
 def test_public_package_exports() -> None:
     expected = {
         "ALERT_COLUMNS",
+        "EDITORIAL_RC",
         "EPISODE_COLUMNS",
         "META_ALERT_COLUMNS",
         "PLOT_STYLE",
+        "SERIES_PALETTE",
+        "THEME_COLORS",
         "AlertSummary",
         "AnomalyWindow",
         "ArcsinhScaler",
@@ -767,6 +831,7 @@ def test_public_package_exports() -> None:
         "SupervisedSplit",
         "TrainingConfig",
         "TrainingResult",
+        "add_figure_header",
         "aggregate_by_sid",
         "aggregate_meta_alerts",
         "apply_plot_style",
@@ -786,6 +851,7 @@ def test_public_package_exports() -> None:
         "plot_anomalies",
         "plot_conformal_pvalues",
         "plot_episodes_overview",
+        "plot_forecast_benchmark",
         "plot_prediction_error",
         "plot_quantile_fan",
         "plot_sid_timeseries",
@@ -800,6 +866,7 @@ def test_public_package_exports() -> None:
         "select_top_sids",
         "series_to_supervised",
         "split_train_test",
+        "style_ax",
         "summarize_capture",
         "summarize_conformal",
         "summarize_episodes",
@@ -810,7 +877,7 @@ def test_public_package_exports() -> None:
         "train_quantile_forecaster",
     }
 
-    assert len(expected) == 63
+    assert len(expected) == 69
     assert len(sns_pkg.__all__) == len(set(sns_pkg.__all__))
     assert set(sns_pkg.__all__) == expected
     for name in expected:
