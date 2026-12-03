@@ -1,5 +1,6 @@
 """Anomaly window detection and meta-alert aggregation for NIDS alerts."""
 
+import html
 import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -60,6 +61,39 @@ class AlertSummary:
     spotted_ports: int
     most_aggressive_machines: list[str]
     most_targeted_machines: list[str]
+
+    def to_frame(self) -> pl.DataFrame:
+        """Convert meta-alert summary metrics into a two-column Polars DataFrame."""
+        rows = [
+            ("Test-horizon raw alerts", f"{self.raw_test_alerts:,}"),
+            ("Meta-alerts", f"{self.meta_alert_count:,}"),
+            ("Compression ratio", f"{self.compression_ratio:.2f}%"),
+            ("Spotted machines", f"{self.spotted_machines:,}"),
+            ("Spotted ports", f"{self.spotted_ports:,}"),
+            (
+                "Most aggressive machines",
+                ", ".join(self.most_aggressive_machines) or "-",
+            ),
+            (
+                "Most targeted machines",
+                ", ".join(self.most_targeted_machines) or "-",
+            ),
+        ]
+        return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
+
+    def _repr_html_(self) -> str:
+        frame = self.to_frame()
+        body = "".join(
+            f"<tr><th style='text-align:left;padding:4px 10px'>{html.escape(str(metric))}</th>"
+            f"<td style='text-align:left;padding:4px 10px'>{html.escape(str(value))}</td></tr>"
+            for metric, value in frame.iter_rows()
+        )
+        return (
+            "<table style='border-collapse:collapse'>"
+            "<thead><tr><th style='text-align:left;padding:4px 10px'>Metric</th>"
+            "<th style='text-align:left;padding:4px 10px'>Value</th></tr></thead>"
+            f"<tbody>{body}</tbody></table>"
+        )
 
 
 def _validate_frequency(freq: Frequency) -> None:

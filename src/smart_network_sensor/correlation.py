@@ -1,5 +1,6 @@
 """Multi-scale Risk-Based Alerting (RBA) and Time-Cosine episode correlation."""
 
+import html
 import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -136,6 +137,53 @@ class EpisodeSummary:
     spotted_ports: int
     most_aggressive_machines: list[str]
     most_targeted_machines: list[str]
+
+    def to_frame(self) -> pl.DataFrame:
+        """Convert episode summary metrics into a two-column Polars DataFrame."""
+        esc_pct = (
+            100.0 * self.escalated_alerts / self.raw_test_alerts
+            if self.raw_test_alerts > 0
+            else 0.0
+        )
+        rows = [
+            ("Test-horizon raw alerts", f"{self.raw_test_alerts:,}"),
+            (
+                "Escalated alerts",
+                f"{self.escalated_alerts:,} ({esc_pct:.1f}% of test)",
+            ),
+            ("Correlated attack episodes", f"{self.episode_count:,}"),
+            ("Alert-to-episode compression", f"{self.compression_ratio:.2f}%"),
+            (
+                "Priority-1 recall",
+                f"{self.priority1_recall:.2f}% "
+                f"({self.priority1_retained_alerts:,}/{self.priority1_test_alerts:,})",
+            ),
+            ("Spotted machines", f"{self.spotted_machines:,}"),
+            ("Spotted ports", f"{self.spotted_ports:,}"),
+            (
+                "Most aggressive machines",
+                ", ".join(self.most_aggressive_machines) or "-",
+            ),
+            (
+                "Most targeted machines",
+                ", ".join(self.most_targeted_machines) or "-",
+            ),
+        ]
+        return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
+
+    def _repr_html_(self) -> str:
+        frame = self.to_frame()
+        body = "".join(
+            f"<tr><th style='text-align:left;padding:4px 10px'>{html.escape(str(metric))}</th>"
+            f"<td style='text-align:left;padding:4px 10px'>{html.escape(str(value))}</td></tr>"
+            for metric, value in frame.iter_rows()
+        )
+        return (
+            "<table style='border-collapse:collapse'>"
+            "<thead><tr><th style='text-align:left;padding:4px 10px'>Metric</th>"
+            "<th style='text-align:left;padding:4px 10px'>Value</th></tr></thead>"
+            f"<tbody>{body}</tbody></table>"
+        )
 
 
 def _validate_alerts_for_correlation(alerts: pl.DataFrame) -> None:
