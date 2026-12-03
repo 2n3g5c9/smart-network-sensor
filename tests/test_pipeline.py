@@ -40,7 +40,12 @@ from smart_network_sensor import (
 )
 
 NOTEBOOKS_DIR = Path(__file__).resolve().parent.parent / "notebooks"
-EXPECTED_NOTEBOOK_STEMS = ["SotM34", "Threatglass", "USMA_CDX_Network"]
+EXPECTED_NOTEBOOK_STEMS = [
+    "Benchmark_and_Modern_Formats",
+    "SotM34",
+    "Threatglass",
+    "USMA_CDX_Network",
+]
 _MONTH_NAMES = (
     "Jan",
     "Feb",
