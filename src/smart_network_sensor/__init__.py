@@ -46,11 +46,11 @@ from smart_network_sensor.parsers import (
     resolve_data_path,
 )
 from smart_network_sensor.plotting import (
-    PLOT_STYLE,
     apply_plot_style,
     plot_anomalies,
     plot_conformal_pvalues,
     plot_episodes_overview,
+    plot_forecast_benchmark,
     plot_quantile_fan,
     plot_sid_timeseries,
     plot_training_history,
@@ -81,7 +81,6 @@ __all__ = [
     "ALERT_COLUMNS",
     "EPISODE_COLUMNS",
     "META_ALERT_COLUMNS",
-    "PLOT_STYLE",
     "AlertSummary",
     "AnomalyWindow",
     "ArcsinhScaler",
@@ -119,6 +118,7 @@ __all__ = [
     "plot_anomalies",
     "plot_conformal_pvalues",
     "plot_episodes_overview",
+    "plot_forecast_benchmark",
     "plot_quantile_fan",
     "plot_sid_timeseries",
     "plot_training_history",
