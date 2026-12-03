@@ -10,6 +10,7 @@ import numpy as np
 import polars as pl
 from matplotlib.figure import Figure
 
+import smart_network_sensor as sns_pkg
 from smart_network_sensor import (
     ConformalConfig,
     QuantileTrainingConfig,
@@ -24,7 +25,7 @@ from smart_network_sensor import (
     parse_sotm34,
     plot_anomalies,
     plot_conformal_pvalues,
-    plot_prediction_error,
+    plot_quantile_fan,
     plot_sid_timeseries,
     plot_training_history,
     predict_forecaster,
@@ -41,7 +42,12 @@ from smart_network_sensor import (
 )
 
 NOTEBOOKS_DIR = Path(__file__).resolve().parent.parent / "notebooks"
-EXPECTED_NOTEBOOK_STEMS = ["SotM34", "Threatglass", "USMA_CDX_Network"]
+EXPECTED_NOTEBOOK_STEMS = [
+    "Benchmark_and_Modern_Formats",
+    "SotM34",
+    "Threatglass",
+    "USMA_CDX_Network",
+]
 _MONTH_NAMES = (
     "Jan",
     "Feb",
@@ -131,7 +137,17 @@ def _write_synthetic_sotm34_log(path: Path, *, total_hours: int = 40, burst_hour
     return path
 
 
-def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
+def test_public_package_exports() -> None:
+    exports = sns_pkg.__all__
+    assert exports
+    assert len(exports) == len(set(exports))
+    for name in exports:
+        assert not name.startswith("_")
+        assert hasattr(sns_pkg, name)
+        assert getattr(sns_pkg, name) is not None
+
+
+def test_legacy_lstm_meta_alert_pipeline(tmp_path: Path) -> None:
     log_path = _write_synthetic_sotm34_log(tmp_path / "synthetic_sotm34.log")
 
     snort_df = parse_sotm34(log_path, default_year=2005)
@@ -146,24 +162,26 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     assert set(top_sids) == {"1001", "1002", "1003"}
     assert top_df.columns == ["Date", *top_sids]
 
-    raw_arr = top_df.select(top_sids).to_numpy(order="c").astype(np.float64)
-    split_idx = len(raw_arr) // 2
-    scaler, _ = scale_series(raw_arr[:split_idx])
-    reframed = series_to_supervised(scaler.transform(raw_arr), top_sids, n_in=1, n_out=1)
-    vals = reframed.to_numpy(order="c").astype(np.float64)
-    n_f = len(top_sids)
-    train_x = np.ascontiguousarray(vals[:split_idx, :-n_f].reshape(-1, 1, n_f))
-    train_y = np.ascontiguousarray(vals[:split_idx, -n_f:])
-    test_x = np.ascontiguousarray(vals[split_idx:, :-n_f].reshape(-1, 1, n_f))
-    test_y = np.ascontiguousarray(vals[split_idx:, -n_f:])
-    test_index = top_df["Date"].slice(1 + split_idx)
+    raw_matrix = top_df.select(top_sids).to_numpy()
+    split_pos = len(raw_matrix) // 2
+    scaler, _ = scale_series(raw_matrix[:split_pos])
+    scaled = np.asarray(scaler.transform(raw_matrix), dtype=np.float64)
+    sup = series_to_supervised(scaled, top_sids, n_in=1, n_out=1, dropnan=True).to_numpy()
+    n_feat = len(top_sids)
+    train_x = np.ascontiguousarray(sup[: split_pos - 1, :-n_feat].reshape((-1, 1, n_feat)))
+    train_y = np.ascontiguousarray(sup[: split_pos - 1, -n_feat:])
+    test_x = np.ascontiguousarray(sup[split_pos - 1 :, :-n_feat].reshape((-1, 1, n_feat)))
+    test_y = np.ascontiguousarray(sup[split_pos - 1 :, -n_feat:])
+    test_index = top_df["Date"].slice(split_pos)
 
     config = TrainingConfig(max_epochs=40, neurons=8, batch_size=16, patience=20, seed=42)
     result = train_forecaster(train_x, train_y, config=config)
     assert result.epochs_run >= 1
 
-    y_hat_scaled = predict_forecaster(result.model, test_x)
-    y_hat = np.asarray(scaler.inverse_transform(y_hat_scaled), dtype=np.float64)
+    y_hat = np.asarray(
+        scaler.inverse_transform(predict_forecaster(result.model, test_x)),
+        dtype=np.float64,
+    )
     y_true = np.asarray(scaler.inverse_transform(test_y), dtype=np.float64)
 
     rmse = compute_rmse(y_true, y_hat)
@@ -180,7 +198,6 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     )
 
     anomalies = detect_anomalies(y_df, y_hat_df, freq)
-    assert anomalies
     assert "1001" in anomalies
     burst_ts = datetime(2005, 3, 2, 6, 0, 0)
     assert any(window.start <= burst_ts <= window.end for window in anomalies["1001"])
@@ -203,41 +220,10 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     assert summary.most_aggressive_machines
     assert summary.most_targeted_machines
 
-    matplotlib.use("Agg")
-    figs: list[Figure] = []
-    leaked: list[int] = []
-    with plt.rc_context():
-        try:
-            apply_plot_style()
-            figs.append(
-                plot_sid_timeseries(
-                    grouped_df,
-                    title="Synthetic Timeseries per SID (logarithmic scale)",
-                )
-            )
-            figs.append(
-                plot_sid_timeseries(
-                    top_df,
-                    title="Synthetic TOP 3 timeseries per SID (logarithmic scale)",
-                )
-            )
-            figs.append(plot_training_history(result))
-            figs.append(plot_prediction_error(y_df, y_hat_df))
-            figs.append(plot_anomalies(y_df, anomalies))
-            for fig in figs:
-                assert isinstance(fig, Figure)
-                fig.canvas.draw()
-        finally:
-            for fig in figs:
-                plt.close(fig)
-            leaked = list(plt.get_fignums())
-            plt.close("all")
-    assert leaked == []
-
 
 def test_quantile_conformal_episode_pipeline(tmp_path: Path) -> None:
     log_path = _write_synthetic_sotm34_log(
-        tmp_path / "synthetic_v3.log",
+        tmp_path / "synthetic_quantile.log",
         total_hours=60,
         burst_hour=50,
     )
@@ -279,10 +265,6 @@ def test_quantile_conformal_episode_pipeline(tmp_path: Path) -> None:
         [split.test_index.alias("Date").to_frame(), pl.from_numpy(test_true, schema=top_sids)],
         how="horizontal",
     )
-    pred_df = pl.concat(
-        [split.test_index.alias("Date").to_frame(), pl.from_numpy(q_test.median, schema=top_sids)],
-        how="horizontal",
-    )
 
     rmse = compute_rmse(test_true, q_test.median)
     assert math.isfinite(rmse)
@@ -315,11 +297,13 @@ def test_quantile_conformal_episode_pipeline(tmp_path: Path) -> None:
 
     matplotlib.use("Agg")
     figs: list[Figure] = []
+    leaked: list[int] = []
     with plt.rc_context():
         try:
             apply_plot_style()
+            figs.append(plot_sid_timeseries(grouped_df, title="Synthetic Timeseries"))
             figs.append(plot_training_history(q_res))
-            figs.append(plot_prediction_error(test_df, pred_df))
+            figs.append(plot_quantile_fan(test_df, q_test, top_k=2))
             figs.append(plot_anomalies(test_df, conformal.anomalies))
             figs.append(plot_conformal_pvalues(conformal, alpha=0.05))
             for fig in figs:
@@ -328,7 +312,9 @@ def test_quantile_conformal_episode_pipeline(tmp_path: Path) -> None:
         finally:
             for fig in figs:
                 plt.close(fig)
+            leaked = list(plt.get_fignums())
             plt.close("all")
+    assert leaked == []
 
 
 def test_notebooks_in_sync() -> None:

@@ -1,5 +1,6 @@
 """Multi-scale Risk-Based Alerting (RBA) and Time-Cosine episode correlation."""
 
+import html
 import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -9,6 +10,7 @@ from typing import Final
 
 import numpy as np
 import polars as pl
+from numpy.typing import NDArray
 
 from smart_network_sensor._validation import (
     POLARS_FREQ,
@@ -130,6 +132,53 @@ class EpisodeSummary:
     most_aggressive_machines: list[str]
     most_targeted_machines: list[str]
 
+    def to_frame(self) -> pl.DataFrame:
+        """Convert episode summary metrics into a two-column Polars DataFrame."""
+        esc_pct = (
+            100.0 * self.escalated_alerts / self.raw_test_alerts
+            if self.raw_test_alerts > 0
+            else 0.0
+        )
+        rows = [
+            ("Test-horizon raw alerts", f"{self.raw_test_alerts:,}"),
+            (
+                "Escalated alerts",
+                f"{self.escalated_alerts:,} ({esc_pct:.1f}% of test)",
+            ),
+            ("Correlated attack episodes", f"{self.episode_count:,}"),
+            ("Alert-to-episode compression", f"{self.compression_ratio:.2f}%"),
+            (
+                "Priority-1 recall",
+                f"{self.priority1_recall:.2f}% "
+                f"({self.priority1_retained_alerts:,}/{self.priority1_test_alerts:,})",
+            ),
+            ("Spotted machines", f"{self.spotted_machines:,}"),
+            ("Spotted ports", f"{self.spotted_ports:,}"),
+            (
+                "Most aggressive machines",
+                ", ".join(self.most_aggressive_machines) or "-",
+            ),
+            (
+                "Most targeted machines",
+                ", ".join(self.most_targeted_machines) or "-",
+            ),
+        ]
+        return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
+
+    def _repr_html_(self) -> str:
+        frame = self.to_frame()
+        body = "".join(
+            f"<tr><th style='text-align:left;padding:4px 10px'>{html.escape(str(metric))}</th>"
+            f"<td style='text-align:left;padding:4px 10px'>{html.escape(str(value))}</td></tr>"
+            for metric, value in frame.iter_rows()
+        )
+        return (
+            "<table style='border-collapse:collapse'>"
+            "<thead><tr><th style='text-align:left;padding:4px 10px'>Metric</th>"
+            "<th style='text-align:left;padding:4px 10px'>Value</th></tr></thead>"
+            f"<tbody>{body}</tbody></table>"
+        )
+
 
 def _subnet24(ip: str) -> str:
     parts = ip.split(".")
@@ -147,6 +196,53 @@ def _port_class(port_str: str | None) -> str:
     if port < 49152:
         return "registered"
     return "ephemeral"
+
+
+def _compute_escalation_masks(
+    work: pl.DataFrame,
+    *,
+    anomalies: Mapping[str, Sequence[AnomalyWindow]] | None,
+    risk_threshold: float,
+    priority1_floor: float,
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_]]:
+    """Return boolean masks ``(by_risk, by_conformal, by_priority1)`` for sorted ``work``."""
+    by_risk = np.asarray(
+        (work["_risk"] >= risk_threshold).fill_null(False).to_numpy(),
+        dtype=bool,
+    )
+    by_p1 = np.asarray(
+        (
+            (work["Priority"].cast(pl.String) == "1").fill_null(False)
+            & (work["_risk"] >= priority1_floor).fill_null(False)
+        ).to_numpy(),
+        dtype=bool,
+    )
+
+    by_conformal = np.zeros(len(work), dtype=bool)
+    if anomalies:
+        dates_s = work["Date"]
+        work_sids = work["SID"].cast(pl.String)
+        has_no_nulls = dates_s.null_count() == 0
+        for anom_sid, windows in anomalies.items():
+            sid_str = str(anom_sid)
+            for win in windows:
+                if is_missing(win.start) or is_missing(win.end) or win.end <= win.start:
+                    continue
+                if has_no_nulls:
+                    lo = int(dates_s.search_sorted(win.start, side="left"))
+                    hi = int(dates_s.search_sorted(win.end, side="left"))
+                    if lo < hi:
+                        by_conformal[lo:hi] |= (
+                            work_sids.slice(lo, hi - lo).eq(sid_str).fill_null(False).to_numpy()
+                        )
+                else:
+                    by_conformal |= (
+                        ((dates_s >= win.start) & (dates_s < win.end) & (work_sids == sid_str))
+                        .fill_null(False)
+                        .to_numpy()
+                    )
+
+    return by_risk, by_conformal, by_p1
 
 
 def score_alert_risk(
@@ -455,40 +551,13 @@ def correlate_episodes(
     if work.is_empty():
         return _empty_episodes(date_dtype)
 
-    # Mark alerts belonging to a spiked SID inside its half-open [window.start, window.end) span
-    in_sid_window = np.zeros(len(work), dtype=bool)
-    if anomalies:
-        dates_s = work["Date"]
-        work_sids = work["SID"].cast(pl.String)
-        has_no_nulls = dates_s.null_count() == 0
-        for anom_sid, windows in anomalies.items():
-            sid_str = str(anom_sid)
-            for win in windows:
-                if is_missing(win.start) or is_missing(win.end) or win.end <= win.start:
-                    continue
-                if has_no_nulls:
-                    lo = int(dates_s.search_sorted(win.start, side="left"))
-                    hi = int(dates_s.search_sorted(win.end, side="left"))
-                    if lo < hi:
-                        in_sid_window[lo:hi] |= (
-                            work_sids.slice(lo, hi - lo).eq(sid_str).fill_null(False).to_numpy()
-                        )
-                else:
-                    matched = (
-                        ((dates_s >= win.start) & (dates_s < win.end) & (work_sids == sid_str))
-                        .fill_null(False)
-                        .to_numpy()
-                    )
-                    in_sid_window |= matched
-
-    esc = work.filter(
-        (pl.col("_risk") >= risk_threshold)
-        | pl.Series("_in_win", in_sid_window)
-        | (
-            (pl.col("Priority").cast(pl.String) == "1").fill_null(False)
-            & (pl.col("_risk") >= priority1_floor)
-        )
+    by_risk, by_conformal, by_p1 = _compute_escalation_masks(
+        work,
+        anomalies=anomalies,
+        risk_threshold=risk_threshold,
+        priority1_floor=priority1_floor,
     )
+    esc = work.filter(pl.Series("_esc", by_risk | by_conformal | by_p1))
     if esc.is_empty():
         return _empty_episodes(date_dtype)
 

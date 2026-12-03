@@ -13,17 +13,21 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 
-import smart_network_sensor as sns_pkg
 from smart_network_sensor.anomalies import AnomalyWindow
-from smart_network_sensor.model import LSTMForecaster, TrainingResult
+from smart_network_sensor.conformal import ConformalConfig, detect_conformal_anomalies
+from smart_network_sensor.correlation import correlate_episodes, score_alert_risk
+from smart_network_sensor.model import LSTMForecaster, QuantileForecast, TrainingResult
 from smart_network_sensor.plotting import (
     PLOT_STYLE,
     apply_plot_style,
     plot_anomalies,
-    plot_prediction_error,
+    plot_conformal_pvalues,
+    plot_episodes_overview,
+    plot_quantile_fan,
     plot_sid_timeseries,
     plot_training_history,
 )
+from smart_network_sensor.reporting import summarize_escalation
 
 
 def _date_range(
@@ -208,8 +212,6 @@ def test_frame_plotters_reject_non_real_column_dtypes() -> None:
         with pytest.raises(ValueError, match="real numeric"):
             plot_sid_timeseries(bad_frame, title="Bad Column", log_scale=False)
         with pytest.raises(ValueError, match="real numeric"):
-            plot_prediction_error(bad_frame, bad_frame)
-        with pytest.raises(ValueError, match="real numeric"):
             plot_anomalies(bad_frame, {})
 
 
@@ -232,7 +234,6 @@ def test_frame_plotters_reject_non_real_column_dtypes() -> None:
 def test_plot_helpers_reject_invalid_figsize(bad_figsize: Any) -> None:
     dates = _date_range(datetime(2020, 1, 1), 3)
     actual = pl.DataFrame({"Date": dates, "100": [1.0, 2.0, 3.0]})
-    predicted = pl.DataFrame({"Date": dates, "100": [1.0, 1.5, 2.5]})
     result = _make_training_result(train_losses=[0.5, 0.3], val_losses=[])
     figsize_arg = cast(tuple[float, float], bad_figsize)
 
@@ -240,8 +241,6 @@ def test_plot_helpers_reject_invalid_figsize(bad_figsize: Any) -> None:
         plot_sid_timeseries(actual, title="Test", figsize=figsize_arg)
     with pytest.raises(ValueError, match="figsize"):
         plot_training_history(result, figsize=figsize_arg)
-    with pytest.raises(ValueError, match="figsize"):
-        plot_prediction_error(actual, predicted, figsize=figsize_arg)
     with pytest.raises(ValueError, match="figsize"):
         plot_anomalies(actual, {}, figsize=figsize_arg)
 
@@ -315,61 +314,6 @@ def test_plot_training_history_rejects_invalid_losses() -> None:
     mismatched_val = _make_training_result(train_losses=[0.4, 0.3, 0.2], val_losses=[0.5, 0.4])
     with pytest.raises(ValueError, match="Length mismatch"):
         plot_training_history(mismatched_val)
-
-
-def test_plot_prediction_error_renders_absolute_residuals() -> None:
-    dates = _date_range(datetime(2020, 1, 1), 4)
-    actual = pl.DataFrame({"Date": dates, "100": [1.0, 5.0, 2.0, 4.0], "200": [3.0, 1.0, 6.0, 2.0]})
-    predicted = pl.DataFrame(
-        {"Date": dates, "100": [1.5, 2.0, 3.0, 4.0], "200": [1.0, 4.0, 6.0, 5.0]}
-    )
-
-    fig = plot_prediction_error(actual, predicted, figsize=(14.0, 4.0))
-    try:
-        assert isinstance(fig, Figure)
-        fig.canvas.draw()
-        ax = fig.axes[0]
-        assert ax.get_title() == "Prediction Error"
-        assert ax.get_xlabel() == "Date"
-        assert ax.get_legend() is None
-        assert len(ax.lines) == 2
-        np.testing.assert_allclose(
-            np.asarray(ax.lines[0].get_ydata(), dtype=np.float64), [0.5, 3.0, 1.0, 0.0]
-        )
-        np.testing.assert_allclose(
-            np.asarray(ax.lines[1].get_ydata(), dtype=np.float64), [2.0, 3.0, 0.0, 3.0]
-        )
-        assert tuple(fig.get_size_inches()) == pytest.approx((14.0, 4.0))
-    finally:
-        plt.close(fig)
-
-
-def test_plot_prediction_error_rejects_mismatched_or_empty_frames() -> None:
-    dates = _date_range(datetime(2020, 1, 1), 4)
-    actual = pl.DataFrame({"Date": dates, "100": [1.0, 2.0, 3.0, 4.0], "200": [2.0, 3.0, 4.0, 5.0]})
-    empty = pl.DataFrame(schema={"Date": pl.Datetime("us"), "100": pl.Float64, "200": pl.Float64})
-
-    with pytest.raises(ValueError, match="actual must not be empty"):
-        plot_prediction_error(empty, actual)
-
-    with pytest.raises(ValueError, match="predicted must not be empty"):
-        plot_prediction_error(actual, empty)
-
-    shorter = actual.head(3)
-    with pytest.raises(ValueError, match="Shape mismatch"):
-        plot_prediction_error(actual, shorter)
-
-    reordered_cols = actual.select("Date", "200", "100")
-    with pytest.raises(ValueError, match="Column mismatch"):
-        plot_prediction_error(actual, reordered_cols)
-
-    shifted = actual.with_columns(_date_range(datetime(2020, 1, 2), 4).alias("Date"))
-    with pytest.raises(ValueError, match="Date mismatch"):
-        plot_prediction_error(actual, shifted)
-
-    non_numeric = pl.DataFrame({"Date": dates, "100": ["x"] * 4, "200": ["y"] * 4})
-    with pytest.raises(ValueError, match="numeric"):
-        plot_prediction_error(actual, non_numeric)
 
 
 def test_plot_anomalies_draws_shaded_spans_and_supports_empty_mapping() -> None:
@@ -449,7 +393,6 @@ def test_tz_aware_datetime_with_null_renders_across_frame_plotters() -> None:
         dtype=pl.Datetime("us", time_zone="America/New_York"),
     )
     actual = pl.DataFrame({"Date": tz_null_dates, "100": [1.0, 2.0, 5.0]})
-    predicted = pl.DataFrame({"Date": tz_null_dates, "100": [1.0, 1.5, 2.0]})
     window = AnomalyWindow(start=tz_null_dates[0], end=tz_null_dates[2])
 
     fig_ts = plot_sid_timeseries(actual, title="TZ Null Timeseries", log_scale=True)
@@ -458,13 +401,6 @@ def test_tz_aware_datetime_with_null_renders_across_frame_plotters() -> None:
         assert fig_ts.axes[0].get_yscale() == "log"
     finally:
         plt.close(fig_ts)
-
-    fig_err = plot_prediction_error(actual, predicted)
-    try:
-        fig_err.canvas.draw()
-        assert fig_err.axes[0].get_title() == "Prediction Error"
-    finally:
-        plt.close(fig_err)
 
     fig_anom = plot_anomalies(actual, {"100": [window]})
     try:
@@ -575,7 +511,6 @@ def test_plot_helpers_close_figure_on_post_subplots_exception(
 
     dates = _date_range(datetime(2020, 1, 1), 3)
     actual = pl.DataFrame({"Date": dates, "100": [1.0, 2.0, 3.0]})
-    predicted = pl.DataFrame({"Date": dates, "100": [1.0, 1.5, 2.5]})
     result = _make_training_result(train_losses=[0.5, 0.3], val_losses=[0.6, 0.4])
 
     with pytest.raises(RuntimeError, match="simulated plot failure"):
@@ -587,19 +522,165 @@ def test_plot_helpers_close_figure_on_post_subplots_exception(
     assert plt.get_fignums() == []
 
     with pytest.raises(RuntimeError, match="simulated plot failure"):
-        plot_prediction_error(actual, predicted)
-    assert plt.get_fignums() == []
-
-    with pytest.raises(RuntimeError, match="simulated plot failure"):
         plot_anomalies(actual, {})
     assert plt.get_fignums() == []
 
 
-def test_public_package_exports() -> None:
-    exports = sns_pkg.__all__
-    assert exports
-    assert len(exports) == len(set(exports))
-    for name in exports:
-        assert not name.startswith("_")
-        assert hasattr(sns_pkg, name)
-        assert getattr(sns_pkg, name) is not None
+def test_plot_sid_timeseries_highlights_splits_and_outages() -> None:
+    dates = _date_range(datetime(2026, 1, 1), 12)
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "100": [1.0, 2.0, 0.0, 0.0, 3.0, 5.0, 2.0, 4.0, 50.0, 3.0, 2.0, 1.0],
+            "200": [1.0, 1.0, 0.0, 0.0, 1.0, 2.0, 1.0, 1.0, 10.0, 1.0, 1.0, 1.0],
+            "300": [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+        }
+    )
+    labels = {"100": "SID 100: Scan", "200": "SID 200: Exploit", "300": "SID 300: Ping"}
+
+    fig_ts = plot_sid_timeseries(
+        df,
+        title="Highlighted SIDs",
+        ylabel="Alerts / hour",
+        highlight_top=2,
+        sid_labels=labels,
+        split_dates=[("Val", dates[6]), ("Test", dates[8])],
+        outage_spans=[(dates[2], dates[3], "2h gap")],
+    )
+    try:
+        fig_ts.canvas.draw()
+        ax = fig_ts.axes[0]
+        assert ax.get_ylabel() == "Alerts / hour"
+        legend = ax.get_legend()
+        assert legend is not None
+        assert len(legend.get_texts()) == 2
+    finally:
+        plt.close(fig_ts)
+
+
+def test_plot_training_history_marks_best_epoch() -> None:
+    res = _make_training_result(train_losses=[0.5, 0.3, 0.25], val_losses=[0.6, 0.35, 0.4])
+    fig_hist = plot_training_history(res, mark_best=True)
+    try:
+        fig_hist.canvas.draw()
+        legend = fig_hist.axes[0].get_legend()
+        assert legend is not None
+        assert any("best val" in t.get_text() for t in legend.get_texts())
+    finally:
+        plt.close(fig_hist)
+
+
+def test_plot_quantile_fan_and_conformal_diagnostics() -> None:
+    dates = _date_range(datetime(2026, 1, 1), 12)
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "100": [1.0, 2.0, 0.0, 0.0, 3.0, 5.0, 2.0, 4.0, 50.0, 3.0, 2.0, 1.0],
+            "200": [1.0, 1.0, 0.0, 0.0, 1.0, 2.0, 1.0, 1.0, 10.0, 1.0, 1.0, 1.0],
+            "300": [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+        }
+    )
+    labels = {"100": "SID 100: Scan", "200": "SID 200: Exploit", "300": "SID 300: Ping"}
+
+    q50 = np.full((12, 3), 1.5, dtype=np.float64)
+    q90 = np.full((12, 3), 3.0, dtype=np.float64)
+    q99 = np.full((12, 3), 5.0, dtype=np.float64)
+    q_forecast = QuantileForecast(
+        median=q50,
+        quantiles=np.stack([q50, q90, q99], axis=-1),
+        levels=(0.5, 0.9, 0.99),
+    )
+    fig_fan = plot_quantile_fan(df, q_forecast, top_k=2, sid_labels=labels, ylabel="Alerts / hour")
+    try:
+        fig_fan.canvas.draw()
+        assert len(fig_fan.axes) == 2
+    finally:
+        plt.close(fig_fan)
+
+    conformal = detect_conformal_anomalies(
+        df.slice(6),
+        QuantileForecast(
+            median=q50[6:],
+            quantiles=np.stack([q50[6:], q90[6:], q99[6:]], axis=-1),
+            levels=(0.5, 0.9, 0.99),
+        ),
+        freq="h",
+        cal_actual=df.slice(0, 6),
+        cal_predicted=QuantileForecast(
+            median=q50[:6],
+            quantiles=np.stack([q50[:6], q90[:6], q99[:6]], axis=-1),
+            levels=(0.5, 0.9, 0.99),
+        ),
+        config=ConformalConfig(alpha=0.05, regime_aware=False),
+    )
+    fig_anom = plot_anomalies(
+        df.slice(6),
+        conformal.anomalies,
+        global_p_values=conformal.global_p_values,
+        alpha=0.05,
+        freq="h",
+        log_scale=True,
+        highlight_top=2,
+        sid_labels=labels,
+        ylabel="Alerts / hour",
+    )
+    try:
+        fig_anom.canvas.draw()
+        assert fig_anom.axes[0].get_yscale() == "symlog"
+    finally:
+        plt.close(fig_anom)
+
+    fig_p = plot_conformal_pvalues(conformal, alpha=0.05, annotate_top=2, sid_labels=labels)
+    try:
+        fig_p.canvas.draw()
+    finally:
+        plt.close(fig_p)
+
+
+def test_plot_episodes_overview_non_empty_and_empty() -> None:
+    dates = _date_range(datetime(2026, 1, 1), 12)
+    alerts = pl.DataFrame(
+        [
+            {
+                "Date": dates[8],
+                "GID": "1",
+                "SID": "100",
+                "Rev": "1",
+                "Description": "Scan Burst",
+                "Classification": "Recon",
+                "Priority": "1",
+                "IPsrc": "10.0.0.1",
+                "Psrc": "50000",
+                "IPdst": "192.168.1.10",
+                "Pdst": "443",
+            },
+            {
+                "Date": dates[9],
+                "GID": "1",
+                "SID": "200",
+                "Rev": "1",
+                "Description": "Routine Ping",
+                "Classification": "Misc",
+                "Priority": "3",
+                "IPsrc": "10.0.0.2",
+                "Psrc": None,
+                "IPdst": "192.168.1.11",
+                "Pdst": None,
+            },
+        ]
+    )
+    risk = score_alert_risk(alerts, freq="h")
+    episodes = correlate_episodes(alerts, risk_scores=risk, test_start=dates[8])
+    esc_tbl = summarize_escalation(alerts, risk_scores=risk, test_start=dates[8])
+    fig_ep = plot_episodes_overview(episodes, risk_threshold=0.52, escalation_breakdown=esc_tbl)
+    try:
+        fig_ep.canvas.draw()
+        assert len(fig_ep.axes) == 2
+    finally:
+        plt.close(fig_ep)
+
+    fig_ep_empty = plot_episodes_overview(episodes.head(0), risk_threshold=0.52)
+    try:
+        fig_ep_empty.canvas.draw()
+    finally:
+        plt.close(fig_ep_empty)

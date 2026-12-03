@@ -230,3 +230,10 @@ def test_correlation_unsorted_rows_conformal_surprise_and_edge_cases() -> None:
         correlate_episodes(alerts, risk_scores=scores.head(1))
     with pytest.raises(ValueError, match="missing required columns"):
         score_alert_risk(pl.DataFrame({"Date": [t0]}))
+
+    frame = zero_summary.to_frame()
+    assert frame.columns == ["Metric", "Value"]
+    assert len(frame) == 9
+    html_repr = zero_summary._repr_html_()
+    assert "<table" in html_repr
+    assert "Priority-1 recall" in html_repr

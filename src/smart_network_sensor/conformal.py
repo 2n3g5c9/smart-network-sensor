@@ -22,8 +22,10 @@ from smart_network_sensor.anomalies import AnomalyWindow
 from smart_network_sensor.model import QuantileForecast
 
 type PValueCombination = Literal["harmonic", "fisher"]
+type FDRControl = Literal["none", "bh"]
 
 _VALID_COMBINATIONS: Final[tuple[PValueCombination, ...]] = ("harmonic", "fisher")
+_VALID_FDR_CONTROLS: Final[tuple[FDRControl, ...]] = ("none", "bh")
 _QUIET_REGIME: Final[int] = 0
 _ACTIVE_REGIME: Final[int] = 1
 
@@ -50,6 +52,7 @@ class ConformalConfig:
     min_regime_samples: int = 8
     max_history: int = 256
     combination: PValueCombination = "harmonic"
+    fdr_control: FDRControl = "none"
 
     def __post_init__(self) -> None:
         validate_probability(self.alpha, "alpha")
@@ -63,6 +66,9 @@ class ConformalConfig:
         validate_positive_int(self.max_history, "max_history")
         if self.combination not in _VALID_COMBINATIONS:
             msg = f"combination must be one of {_VALID_COMBINATIONS}, got {self.combination!r}"
+            raise ValueError(msg)
+        if self.fdr_control not in _VALID_FDR_CONTROLS:
+            msg = f"fdr_control must be one of {_VALID_FDR_CONTROLS}, got {self.fdr_control!r}"
             raise ValueError(msg)
 
 
@@ -82,7 +88,7 @@ class ConformalResult:
 def _validate_actual_frame(
     frame: pl.DataFrame, name: str
 ) -> tuple[NDArray[np.float64], pl.Series, list[str]]:
-    dt_series = validate_datetime_column(frame, name)
+    dt_series = validate_datetime_column(frame, name, strict_monotonic=True)
     sid_cols = [col for col in frame.columns if col != "Date"]
     if frame.is_empty() or not sid_cols:
         return np.empty((len(frame), len(sid_cols)), dtype=np.float64), dt_series, sid_cols
@@ -119,10 +125,7 @@ def _compute_upper_scores(
             raw_excess = np.maximum(0.0, actual_arr - q_upper)
             return np.ascontiguousarray(raw_excess / spread, dtype=np.float64)
 
-    if "Date" not in predicted.columns or not isinstance(predicted.schema["Date"], pl.Datetime):
-        pred_dtype = predicted.schema.get("Date", "missing")
-        msg = f"{subject}_predicted must contain a Datetime 'Date' column, got {pred_dtype}"
-        raise TypeError(msg)
+    pred_dates = validate_datetime_column(predicted, f"{subject}_predicted", strict_monotonic=False)
     if predicted.shape != actual.shape:
         msg = (
             f"Shape mismatch between {subject}_actual {actual.shape} "
@@ -132,7 +135,7 @@ def _compute_upper_scores(
     if actual.columns != predicted.columns:
         msg = f"Column mismatch between {subject}_actual and {subject}_predicted"
         raise ValueError(msg)
-    if not dt_series.equals(predicted["Date"]):
+    if not dt_series.equals(pred_dates):
         msg = f"Date mismatch between {subject}_actual and {subject}_predicted"
         raise ValueError(msg)
 
@@ -217,6 +220,30 @@ def _combine_pvalues(
     return np.ascontiguousarray(combined, dtype=np.float64)
 
 
+def _benjamini_hochberg_mask(
+    p_matrix: NDArray[np.float64],
+    scores_matrix: NDArray[np.float64],
+    alpha: float,
+) -> NDArray[np.bool_]:
+    """Return per-(row, SID) anomaly mask applying Benjamini-Hochberg across SIDs per timestep."""
+    n_rows, n_cols = p_matrix.shape
+    mask = np.zeros((n_rows, n_cols), dtype=bool)
+    if n_rows == 0 or n_cols == 0:
+        return mask
+
+    thresholds = (np.arange(1, n_cols + 1, dtype=np.float64) / float(n_cols)) * alpha
+    for row_idx in range(n_rows):
+        row_p = p_matrix[row_idx]
+        order = np.argsort(row_p, kind="mergesort")
+        sorted_p = row_p[order]
+        passed = np.nonzero(sorted_p <= thresholds)[0]
+        if passed.size > 0:
+            cutoff = int(passed[-1]) + 1
+            selected = order[:cutoff]
+            mask[row_idx, selected] = scores_matrix[row_idx, selected] > 0.0
+    return mask
+
+
 def detect_conformal_anomalies(
     actual: pl.DataFrame,
     predicted: pl.DataFrame | QuantileForecast,
@@ -277,7 +304,7 @@ def detect_conformal_anomalies(
 
     anomalies: dict[str, list[AnomalyWindow]] = {}
 
-    for col_idx, sid in enumerate(sid_cols):
+    for col_idx in range(n_sids):
         pooled_buf: deque[float] = deque(maxlen=config.max_history)
         regime_bufs: dict[int, deque[float]] = {
             _QUIET_REGIME: deque(maxlen=config.max_history),
@@ -308,18 +335,20 @@ def detect_conformal_anomalies(
                 pooled_buf.append(score)
                 regime_bufs[reg].append(score)
 
-        # Build half-open [start, end) windows strictly on positive anomalous surges
+    if config.fdr_control == "bh":
+        flag_matrix = _benjamini_hochberg_mask(p_matrix, scores_test, config.alpha)
+    else:
+        flag_matrix = (p_matrix <= config.alpha) & (scores_test > 0.0)
+
+    # Build half-open [start, end) windows strictly on positive anomalous surges
+    for col_idx, sid in enumerate(sid_cols):
         sid_windows: list[AnomalyWindow] = []
         pos = 0
         while pos < n_test:
-            if p_matrix[pos, col_idx] <= config.alpha and scores_test[pos, col_idx] > 0.0:
+            if bool(flag_matrix[pos, col_idx]):
                 start_ts = test_timestamps[pos]
                 last_pos = pos
-                while (
-                    last_pos + 1 < n_test
-                    and p_matrix[last_pos + 1, col_idx] <= config.alpha
-                    and scores_test[last_pos + 1, col_idx] > 0.0
-                ):
+                while last_pos + 1 < n_test and bool(flag_matrix[last_pos + 1, col_idx]):
                     last_pos += 1
                 end_ts = test_timestamps[last_pos] + min_window
                 sid_windows.append(AnomalyWindow(start=start_ts, end=end_ts))

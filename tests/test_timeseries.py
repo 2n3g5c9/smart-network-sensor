@@ -8,6 +8,7 @@ import pytest
 
 from smart_network_sensor.timeseries import (
     ArcsinhScaler,
+    SupervisedSplit,
     aggregate_by_sid,
     prepare_forecast_split,
     scale_series,
@@ -332,50 +333,95 @@ def test_series_to_supervised_supports_1d_input_and_validates_args() -> None:
         series_to_supervised(data_2d, cast(Any, b"ab"))
 
 
-def test_prepare_forecast_split_validation() -> None:
+def test_prepare_forecast_split_validates_inputs_and_trailing_nan() -> None:
     dates = _date_range(datetime(2020, 1, 1), 6)
-    top_df = pl.DataFrame(
+    top_df = pl.DataFrame({"Date": dates, "200": [1.0, 2.0, 3.0, 4.0, 5.0, float("nan")]})
+    scaler, split = prepare_forecast_split(
+        top_df,
+        ["200"],
+        lookback=1,
+        train_ratio=0.5,
+        val_ratio=0.0,
+    )
+    assert isinstance(split, SupervisedSplit)
+    assert split.val_x is None
+    assert split.val_y is None
+    assert split.val_index is None
+    assert split.test_index.equals(dates[4:5])
+    assert split.train_x.flags.c_contiguous
+    assert not np.shares_memory(split.train_x, split.train_y)
+    np.testing.assert_allclose(scaler.inverse_transform(split.test_y), [[5.0]])
+
+    # Too few rows / NaN-depleted supervised rows
+    for n_rows in (0, 1, 2):
+        short_df = pl.DataFrame(
+            {
+                "Date": _date_range(datetime(2020, 1, 1), n_rows),
+                "200": np.arange(n_rows, dtype=np.float64),
+            }
+        )
+        with pytest.raises(ValueError, match="at least"):
+            prepare_forecast_split(short_df, ["200"], lookback=1, val_ratio=0.0)
+
+    nan_depleted = pl.DataFrame(
+        {"Date": _date_range(datetime(2020, 1, 1), 4), "200": [1.0, float("nan"), 3.0, 4.0]}
+    )
+    with pytest.raises(ValueError, match="at least 2"):
+        prepare_forecast_split(nan_depleted, ["200"], lookback=1, val_ratio=0.0)
+
+    # Column / SID / Date / ratio validation
+    two_col = pl.DataFrame(
         {
             "Date": dates,
-            "200": np.arange(6, dtype=np.float64),
             "100": np.arange(6, dtype=np.float64),
+            "200": np.arange(6, dtype=np.float64),
         }
     )
-
     with pytest.raises(ValueError, match="top_sids"):
-        prepare_forecast_split(top_df, ["100", "200"], lookback=1)
+        prepare_forecast_split(two_col, ["200", "100"], lookback=1, val_ratio=0.0)
     with pytest.raises(ValueError, match="top_sids"):
-        prepare_forecast_split(pl.DataFrame({"Date": dates}), [], lookback=1)
+        prepare_forecast_split(pl.DataFrame({"Date": dates}), [], lookback=1, val_ratio=0.0)
     with pytest.raises(ValueError, match="train_ratio"):
-        prepare_forecast_split(top_df, ["200", "100"], lookback=1, train_ratio=1.0)
+        prepare_forecast_split(two_col, ["100", "200"], lookback=1, train_ratio=1.0, val_ratio=0.0)
     with pytest.raises(TypeError, match="Date"):
-        prepare_forecast_split(
-            pl.DataFrame({"200": np.arange(6, dtype=np.float64)}),
-            ["200"],
-            lookback=1,
-        )
+        prepare_forecast_split(two_col.drop("Date"), ["100", "200"], lookback=1, val_ratio=0.0)
     with pytest.raises(TypeError, match="sequence of SID strings"):
-        prepare_forecast_split(top_df, "ab", lookback=1)
-    with pytest.raises(ValueError, match="at least"):
-        prepare_forecast_split(top_df.slice(0, 2), ["200", "100"], lookback=2)
+        prepare_forecast_split(two_col, "ab", lookback=1, val_ratio=0.0)
+    with pytest.raises(TypeError, match="sequence of SID strings"):
+        prepare_forecast_split(two_col, cast(Any, b"ab"), lookback=1, val_ratio=0.0)
 
-    unsorted = pl.Series(
-        "Date",
-        [
-            datetime(2020, 1, 1, 0),
-            datetime(2020, 1, 1, 2),
-            datetime(2020, 1, 1, 1),
-            datetime(2020, 1, 1, 3),
-        ],
-        dtype=pl.Datetime("us"),
-    )
-    with pytest.raises(ValueError, match="strictly increasing"):
-        prepare_forecast_split(
-            pl.DataFrame({"Date": unsorted, "200": np.arange(4, dtype=np.float64)}),
-            ["200"],
-            lookback=1,
-            val_ratio=0.0,
+    for bad_dates in (
+        pl.Series(
+            "Date",
+            [
+                datetime(2020, 1, 1, 0),
+                datetime(2020, 1, 1, 2),
+                datetime(2020, 1, 1, 1),
+                datetime(2020, 1, 1, 3),
+            ],
+            dtype=pl.Datetime("us"),
+        ),
+        pl.Series(
+            "Date",
+            [
+                datetime(2020, 1, 1, 0),
+                datetime(2020, 1, 1, 1),
+                datetime(2020, 1, 1, 1),
+                datetime(2020, 1, 1, 2),
+            ],
+            dtype=pl.Datetime("us"),
+        ),
+        pl.Series(
+            "Date",
+            [datetime(2020, 1, 1, 0), None, datetime(2020, 1, 1, 2), datetime(2020, 1, 1, 3)],
+            dtype=pl.Datetime("us"),
+        ),
+    ):
+        bad_df = pl.DataFrame(
+            {"Date": bad_dates, "200": np.arange(len(bad_dates), dtype=np.float64)}
         )
+        with pytest.raises(ValueError, match="strictly increasing"):
+            prepare_forecast_split(bad_df, ["200"], lookback=1, val_ratio=0.0)
 
 
 def test_aggregate_and_select_top_sids_reindex_complete_regular_grid() -> None:
@@ -463,3 +509,59 @@ def test_prepare_forecast_split_creates_leak_free_train_val_test_windows() -> No
         scaler.inverse_transform(split.test_y),
         expected_test,
     )
+
+
+def test_select_top_sids_causal_training_selection_eliminates_test_leakage() -> None:
+    t0 = datetime(2026, 1, 1, 0, 0, 0)
+    rows: list[dict[str, object]] = []
+    # First 12 hours (train): SIDs "100" (3/hr) and "200" (2/hr) are active; "999" never appears.
+    for h in range(12):
+        ts = t0 + timedelta(hours=h)
+        rows.extend({"Date": ts, "SID": "100"} for _ in range(3))
+        rows.extend({"Date": ts, "SID": "200"} for _ in range(2))
+    # Final 8 hours (val/test): SID "999" floods 50/hr so global ranking would pick it first
+    for h in range(12, 20):
+        ts = t0 + timedelta(hours=h)
+        rows.extend({"Date": ts, "SID": "999"} for _ in range(50))
+        rows.append({"Date": ts, "SID": "100"})
+    alerts = pl.DataFrame(rows)
+
+    leaky_df, leaky_sids = select_top_sids(alerts, "h", n_sids=2)
+    assert leaky_sids == ["999", "100"]
+    assert len(leaky_df) == 20
+
+    causal_df, causal_sids = select_top_sids(
+        alerts,
+        "h",
+        n_sids=2,
+        train_ratio=0.5,
+        val_ratio=0.15,
+        lookback=2,
+    )
+    assert causal_sids == ["100", "200"]
+    assert "999" not in causal_df.columns
+    assert len(causal_df) == 20  # Preserves full capture regular grid bounds
+
+    by_end_df, by_end_sids = select_top_sids(
+        alerts,
+        "h",
+        n_sids=2,
+        selection_end=t0 + timedelta(hours=11),
+    )
+    assert by_end_sids == ["100", "200"]
+    assert len(by_end_df) == 20
+
+    with pytest.raises(ValueError, match="at most one"):
+        select_top_sids(
+            alerts,
+            "h",
+            n_sids=2,
+            selection_end=t0 + timedelta(hours=5),
+            train_ratio=0.5,
+        )
+    with pytest.raises(ValueError, match="val_ratio"):
+        select_top_sids(alerts, "h", n_sids=2, val_ratio=0.15)
+    with pytest.raises(ValueError, match="lookback"):
+        select_top_sids(alerts, "h", n_sids=2, train_ratio=0.5, lookback=-1)
+    with pytest.raises(ValueError, match="No alerts fall within"):
+        select_top_sids(alerts, "h", n_sids=2, selection_end=t0 - timedelta(hours=1))

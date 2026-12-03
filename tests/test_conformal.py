@@ -251,3 +251,61 @@ def test_conformal_symmetric_quantile_levels_and_sparse_100_sid_fisher() -> None
     assert "1001" not in res.anomalies
     assert "1000" in res.anomalies
     assert float(res.global_p_values[2]) < 0.01
+
+
+def test_conformal_fdr_control_bh_suppresses_borderline_noise_and_keeps_true_spike() -> None:
+    cal_idx = _date_range(datetime(2026, 1, 1), 60)
+    test_idx = _date_range(datetime(2026, 1, 3, 12), 4)
+    cols = [str(2000 + i) for i in range(50)]
+
+    # Calibration residuals are zero except one tiny bump of 2.0 on every channel
+    cal_arr = np.zeros((60, 50), dtype=np.float64)
+    cal_arr[0, :] = 2.0
+    cal_actual = pl.concat(
+        [cal_idx.to_frame(), pl.from_numpy(cal_arr, schema=cols)],
+        how="horizontal",
+    )
+    cal_pred = pl.concat(
+        [cal_idx.to_frame(), pl.from_numpy(np.zeros((60, 50)), schema=cols)],
+        how="horizontal",
+    )
+
+    test_arr = np.zeros((4, 50), dtype=np.float64)
+    # Row 1: SID "2000" has a borderline rank p-value ~ 1/61 = 0.016 <= 0.02 (above cal max 2.0).
+    # Unadjusted alpha=0.02 flags it across 50 channels, whereas BH requires <= 0.02/50 = 0.0004.
+    test_arr[1, 0] = 2.1
+    # Row 2: SID "2001" has a large spike (100.0) -> tail p-value << 0.0004, passes BH
+    test_arr[2, 1] = 100.0
+    test_actual = pl.concat(
+        [test_idx.to_frame(), pl.from_numpy(test_arr, schema=cols)],
+        how="horizontal",
+    )
+    test_pred = pl.concat(
+        [test_idx.to_frame(), pl.from_numpy(np.zeros((4, 50)), schema=cols)],
+        how="horizontal",
+    )
+
+    unadjusted = detect_conformal_anomalies(
+        test_actual,
+        test_pred,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_pred,
+        config=ConformalConfig(alpha=0.02, regime_aware=False, fdr_control="none"),
+    )
+    bh_res = detect_conformal_anomalies(
+        test_actual,
+        test_pred,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_pred,
+        config=ConformalConfig(alpha=0.02, regime_aware=False, fdr_control="bh"),
+    )
+
+    assert "2000" in unadjusted.anomalies
+    assert "2000" not in bh_res.anomalies
+    assert "2001" in bh_res.anomalies
+
+    bad_fdr: Any = "bonferroni"
+    with pytest.raises(ValueError, match="fdr_control"):
+        ConformalConfig(fdr_control=bad_fdr)
