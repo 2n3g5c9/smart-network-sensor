@@ -84,6 +84,7 @@ just setup       # Sync locked environment and install prek hooks
 just lab         # Launch JupyterLab with .jupyter/ LSP & theme config
 just sync        # Sync paired .py / .ipynb notebooks and format with Ruff
 just execute-all # Re-execute all notebooks headlessly and re-sync pairs
+just report      # Export clean code-free HTML reports into build/reports/
 just check       # Run sync-check, ruff lint/format, ty, pytest -W error, and uv audit
 just hooks       # Run all prek hooks across tracked files
 
