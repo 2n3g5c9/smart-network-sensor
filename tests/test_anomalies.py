@@ -827,3 +827,6 @@ def test_detect_aggregate_summarize_end_to_end() -> None:
         most_aggressive_machines=["10.1.1.1"],
         most_targeted_machines=["10.2.2.2"],
     )
+    summary_df = summary.to_frame()
+    assert summary_df.columns == ["Metric", "Value"]
+    assert "<table" in summary._repr_html_()

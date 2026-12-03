@@ -17,6 +17,7 @@ from smart_network_sensor._validation import (
     validate_alerts_frame,
     validate_datetime_column,
     validate_frequency,
+    validate_non_negative_int,
     validate_positive_float,
     validate_positive_int,
 )
@@ -57,8 +58,8 @@ class ArcsinhScaler:
     """Causal mean-anchored ``arcsinh`` scaler for sparse, heavy-tailed count series.
 
     Preserves linear resolution near zero while compressing multi-order-of-magnitude
-    alert bursts logarithmically without saturating bounded activation ranges. All-zero
-    training series safely receive ``min_scale`` instead of dividing by zero.
+    alert bursts logarithmically. All-zero training series receive ``min_scale``
+    instead of dividing by zero.
     """
 
     def __init__(self, *, min_scale: float = 1.0, clip_non_negative: bool = True) -> None:
@@ -69,6 +70,20 @@ class ArcsinhScaler:
         self.min_scale = float(min_scale)
         self.clip_non_negative = clip_non_negative
         self.scales_: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+
+    def _prepare_input(
+        self, values: pl.DataFrame | NDArray[np.float64], method: str
+    ) -> NDArray[np.float64]:
+        if self.scales_.size == 0:
+            msg = f"ArcsinhScaler must be fitted before calling {method}"
+            raise ValueError(msg)
+        array = _to_float64_array(values)
+        if array.ndim != 2 or array.shape[1] != self.scales_.shape[0]:
+            msg = (
+                f"Expected 2D array with {self.scales_.shape[0]} features, got shape {array.shape}"
+            )
+            raise ValueError(msg)
+        return array
 
     def fit(self, values: pl.DataFrame | NDArray[np.float64]) -> Self:
         """Estimate per-feature scales from training observations."""
@@ -82,15 +97,7 @@ class ArcsinhScaler:
 
     def transform(self, values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
         """Apply ``arcsinh(x / scale)`` elementwise."""
-        if self.scales_.size == 0:
-            msg = "ArcsinhScaler must be fitted before calling transform"
-            raise ValueError(msg)
-        array = _to_float64_array(values)
-        if array.ndim != 2 or array.shape[1] != self.scales_.shape[0]:
-            msg = (
-                f"Expected 2D array with {self.scales_.shape[0]} features, got shape {array.shape}"
-            )
-            raise ValueError(msg)
+        array = self._prepare_input(values, "transform")
         return np.ascontiguousarray(np.arcsinh(array / self.scales_), dtype=np.float64)
 
     def fit_transform(self, values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
@@ -99,15 +106,7 @@ class ArcsinhScaler:
 
     def inverse_transform(self, values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
         """Invert ``arcsinh`` scaling back to raw count units."""
-        if self.scales_.size == 0:
-            msg = "ArcsinhScaler must be fitted before calling inverse_transform"
-            raise ValueError(msg)
-        array = _to_float64_array(values)
-        if array.ndim != 2 or array.shape[1] != self.scales_.shape[0]:
-            msg = (
-                f"Expected 2D array with {self.scales_.shape[0]} features, got shape {array.shape}"
-            )
-            raise ValueError(msg)
+        array = self._prepare_input(values, "inverse_transform")
         clamped = np.clip(array, -_SINH_CLIP, _SINH_CLIP)
         inv = self.scales_ * np.sinh(clamped)
         if self.clip_non_negative:
@@ -152,15 +151,6 @@ def _validate_2d_scale_input(values: pl.DataFrame | NDArray[np.float64]) -> NDAr
         msg = "values must not contain all-NaN feature columns"
         raise ValueError(msg)
     return array
-
-
-def _compute_split_index(n_rows: int, train_ratio: float, *, subject: str) -> int:
-    _validate_train_ratio(train_ratio)
-    if n_rows < 2:
-        msg = f"{subject} must contain at least 2 rows, got {n_rows}"
-        raise ValueError(msg)
-    split_idx = int(train_ratio * n_rows) + 1
-    return min(max(split_idx, 1), n_rows - 1)
 
 
 def _normalize_sids(sids: pl.Series) -> pl.Series:
@@ -247,15 +237,52 @@ def aggregate_by_sid(
     return grouped, freq
 
 
+def _compute_train_val_indices(
+    n_samples: int,
+    train_ratio: float,
+    val_ratio: float,
+) -> tuple[int, int]:
+    if val_ratio > 0.0:
+        train_end_idx = max(1, min(round(train_ratio * n_samples), n_samples - 2))
+        val_count = max(1, round(val_ratio * n_samples))
+        val_end_idx = min(train_end_idx + val_count, n_samples - 1)
+    else:
+        split_idx = int(train_ratio * n_samples) + 1
+        train_end_idx = min(max(split_idx, 1), n_samples - 1)
+        val_end_idx = train_end_idx
+    return train_end_idx, val_end_idx
+
+
 def select_top_sids(
     alerts: pl.DataFrame,
     freq: Frequency,
     n_sids: int,
+    *,
+    selection_end: datetime | None = None,
+    train_ratio: float | None = None,
+    val_ratio: float = 0.0,
+    lookback: int = 0,
 ) -> tuple[pl.DataFrame, list[str]]:
-    """Aggregate counts for the top-N most frequent SIDs on a complete regular grid."""
+    """Aggregate counts for the top-N most frequent SIDs on a complete regular grid.
+
+    When ``selection_end`` or ``train_ratio`` is supplied, SIDs are ranked strictly from
+    alerts within the training horizon to prevent test-period selection leakage while
+    still emitting counts across the full regular capture grid.
+    """
     validate_alerts_frame(alerts, ("Date", "SID"), require_non_empty=True)
     validate_frequency(freq)
     validate_positive_int(n_sids, "n_sids")
+    validate_non_negative_int(lookback, "lookback")
+
+    if selection_end is not None and train_ratio is not None:
+        msg = "Specify at most one of selection_end or train_ratio"
+        raise ValueError(msg)
+    if train_ratio is not None:
+        _validate_train_ratio(train_ratio)
+        _validate_val_ratio(val_ratio, train_ratio)
+    elif val_ratio != 0.0:
+        msg = "val_ratio may only be non-zero when train_ratio is provided"
+        raise ValueError(msg)
 
     normalized_sids = _normalize_sids(alerts["SID"])
     valid = (
@@ -268,17 +295,10 @@ def select_top_sids(
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
 
-    top_sids = (
-        valid.lazy()
-        .group_by("SID")
-        .agg(pl.len().alias("count"))
-        .sort(["count", "SID"], descending=[True, False])
-        .head(n_sids)
-        .collect()["SID"]
-        .to_list()
-    )
-
     pl_freq = POLARS_FREQ[freq]
+    dt_dtype = valid.schema["Date"]
+    assert isinstance(dt_dtype, pl.Datetime)
+
     bounds_df = valid.select(
         pl.col("Date").dt.truncate(pl_freq).min().alias("start"),
         pl.col("Date").dt.truncate(pl_freq).max().alias("end"),
@@ -289,6 +309,45 @@ def select_top_sids(
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
 
+    if selection_end is not None:
+        ranking_pool = valid.filter(pl.col("Date") <= selection_end)
+    elif train_ratio is not None:
+        regular_dates = pl.datetime_range(
+            start=start_ts,
+            end=end_ts,
+            interval=pl_freq,
+            time_unit=dt_dtype.time_unit,
+            time_zone=dt_dtype.time_zone,
+            eager=True,
+        )
+        min_samples = 3 if val_ratio > 0.0 else 2
+        n_samples = len(regular_dates) - lookback
+        if n_samples < min_samples:
+            msg = (
+                f"regular grid ({len(regular_dates)} buckets) with lookback={lookback} "
+                f"must yield at least {min_samples} supervised samples"
+            )
+            raise ValueError(msg)
+        train_end_idx, _ = _compute_train_val_indices(n_samples, train_ratio, val_ratio)
+        cutoff_bucket = regular_dates[lookback + train_end_idx - 1]
+        ranking_pool = valid.filter(pl.col("Date").dt.truncate(pl_freq) <= cutoff_bucket)
+    else:
+        ranking_pool = valid
+
+    if ranking_pool.is_empty():
+        msg = "No alerts fall within the SID selection horizon"
+        raise ValueError(msg)
+
+    top_sids: list[str] = (
+        ranking_pool.lazy()
+        .group_by("SID")
+        .agg(pl.len().alias("count"))
+        .sort(["count", "SID"], descending=[True, False])
+        .head(n_sids)
+        .collect()["SID"]
+        .to_list()
+    )
+
     filtered = valid.filter(pl.col("SID").is_in(top_sids))
     grouped = _group_counts(
         filtered["Date"],
@@ -296,15 +355,7 @@ def select_top_sids(
         freq,
         bounds=(start_ts, end_ts),
     )
-    available = set(grouped.columns)
-    top_df = grouped.select(
-        "Date",
-        *(
-            pl.col(sid) if sid in available else pl.lit(0.0, dtype=pl.Float64).alias(sid)
-            for sid in top_sids
-        ),
-    )
-    return top_df, top_sids
+    return grouped.select("Date", *top_sids), top_sids
 
 
 def scale_series(
@@ -403,7 +454,8 @@ def _validate_top_frame(
         msg = "top_sids must not be empty"
         raise ValueError(msg)
 
-    dt_series = validate_datetime_column(top_df, "top_df")
+    dt_series = validate_datetime_column(top_df, "top_df", strict_monotonic=True)
+
     actual_columns = [col for col in top_df.columns if col != "Date"]
     if actual_columns != expected_sids:
         msg = (
@@ -456,13 +508,7 @@ def prepare_forecast_split(
         raise ValueError(msg)
 
     row_pos = raw_reframed["_row_pos"]
-    if val_ratio > 0.0:
-        train_end_idx = max(1, min(round(train_ratio * n_samples), n_samples - 2))
-        val_count = max(1, round(val_ratio * n_samples))
-        val_end_idx = min(train_end_idx + val_count, n_samples - 1)
-    else:
-        train_end_idx = _compute_split_index(n_samples, train_ratio, subject="supervised samples")
-        val_end_idx = train_end_idx
+    train_end_idx, val_end_idx = _compute_train_val_indices(n_samples, train_ratio, val_ratio)
 
     last_train_row = int(row_pos[train_end_idx - 1])
     scaler = ArcsinhScaler(min_scale=1.0, clip_non_negative=True).fit(

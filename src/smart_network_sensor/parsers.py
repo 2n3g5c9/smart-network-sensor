@@ -95,6 +95,29 @@ _USMA_SNORT_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 
 
+def resolve_data_path(path: Path | str) -> Path:
+    """Resolve a dataset path from either the repo root or ``notebooks/``."""
+    candidate = Path(path)
+    if candidate.exists():
+        return candidate
+    if not candidate.is_absolute():
+        parent_candidate = Path("..") / candidate
+        if parent_candidate.exists():
+            return parent_candidate
+        repo_root = Path(__file__).resolve().parents[2]
+        repo_candidate = repo_root / candidate
+        if repo_candidate.exists():
+            return repo_candidate
+        # Also allow "../data/foo" passed while running from repository root.
+        parts = candidate.parts
+        if parts and parts[0] == "..":
+            trimmed = repo_root.joinpath(*parts[1:])
+            if trimmed.exists():
+                return trimmed
+    msg = f"Dataset path does not exist: {path}"
+    raise FileNotFoundError(msg)
+
+
 def _validate_year(default_year: int) -> None:
     if isinstance(default_year, bool) or not 1 <= default_year <= 9999:
         msg = f"default_year must be between 1 and 9999, got {default_year}"

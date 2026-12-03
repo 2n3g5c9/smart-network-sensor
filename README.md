@@ -24,7 +24,7 @@
 
 ## ✍️ Foreword
 
-NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. This repository analyzes 3 public captures (`SotM34`, `Threatglass`, and `USMA CDX`), achieving a 93.4–99.8% alert-to-episode compression ratio while retaining 100.0% of critical Priority-1 alerts using channel-independent Huber-quantile forecasting, regime-aware conformal anomaly detection, multi-scale risk scoring, and Time-Cosine episode correlation.
+NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. This repository analyzes 3 public captures (`SotM34`, `Threatglass`, and `USMA CDX`), achieving a 98.7–99.9% alert-to-episode compression ratio while retaining 100.0% of critical Priority-1 alerts using leak-free causal signature selection, channel-independent Huber-quantile forecasting, BH-FDR regime-aware conformal anomaly detection, multi-scale risk scoring, and Time-Cosine episode correlation.
 
 <div align="center">
   <img width="650" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/example.png" alt="smart-network-sensor example">
@@ -61,6 +61,7 @@ Open any notebook under `notebooks/`:
 - [notebooks/SotM34.ipynb](./notebooks/SotM34.ipynb) ([`.py`](./notebooks/SotM34.py))
 - [notebooks/Threatglass.ipynb](./notebooks/Threatglass.ipynb) ([`.py`](./notebooks/Threatglass.py))
 - [notebooks/USMA_CDX_Network.ipynb](./notebooks/USMA_CDX_Network.ipynb) ([`.py`](./notebooks/USMA_CDX_Network.py))
+- [notebooks/Benchmark_and_Modern_Formats.ipynb](./notebooks/Benchmark_and_Modern_Formats.ipynb) ([`.py`](./notebooks/Benchmark_and_Modern_Formats.py)): cross-capture forecaster/correlation ablations and Suricata EVE / Snort 3 JSON showcase
 
 ## 🔧 Development
 

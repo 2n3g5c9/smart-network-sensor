@@ -12,6 +12,7 @@ from smart_network_sensor.parsers import (
     parse_suricata_eve,
     parse_threatglass,
     parse_usma_cdx,
+    resolve_data_path,
 )
 
 
@@ -467,3 +468,24 @@ def test_json_parsers_raise_on_missing_or_unmatched_files(tmp_path: Path) -> Non
         parse_snort3_json(empty_eve)
     with pytest.raises(ValueError, match="default_year"):
         parse_snort3_json(empty_eve, default_year=0)
+
+
+def test_resolve_data_path_finds_bundled_and_temp_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample = tmp_path / "sample.log"
+    sample.write_text("ok", encoding="utf-8")
+    assert resolve_data_path(sample) == sample
+
+    # Resolving from inside a nested directory still finds bundled data/sotm34
+    monkeypatch.chdir(tmp_path)
+    resolved = resolve_data_path("../data/sotm34")
+    assert resolved.exists()
+    assert resolved.name == "sotm34"
+
+    resolved_rel = resolve_data_path("data/sotm34")
+    assert resolved_rel.exists()
+    assert resolved_rel.name == "sotm34"
+
+    with pytest.raises(FileNotFoundError):
+        resolve_data_path("data/does_not_exist_anywhere")
