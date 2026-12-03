@@ -273,15 +273,57 @@ def aggregate_by_sid(
     return grouped, freq
 
 
+def _validate_non_negative_int(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        msg = f"{name} must be >= 0, got {value}"
+        raise ValueError(msg)
+
+
+def _compute_train_val_indices(
+    n_samples: int,
+    train_ratio: float,
+    val_ratio: float,
+) -> tuple[int, int]:
+    if val_ratio > 0.0:
+        train_end_idx = max(1, min(round(train_ratio * n_samples), n_samples - 2))
+        val_count = max(1, round(val_ratio * n_samples))
+        val_end_idx = min(train_end_idx + val_count, n_samples - 1)
+    else:
+        train_end_idx = _compute_split_index(n_samples, train_ratio, subject="supervised samples")
+        val_end_idx = train_end_idx
+    return train_end_idx, val_end_idx
+
+
 def select_top_sids(
     alerts: pl.DataFrame,
     freq: Frequency,
     n_sids: int,
+    *,
+    selection_end: datetime | None = None,
+    train_ratio: float | None = None,
+    val_ratio: float = 0.0,
+    lookback: int = 0,
 ) -> tuple[pl.DataFrame, list[str]]:
-    """Aggregate counts for the top-N most frequent SIDs on a complete regular grid."""
+    """Aggregate counts for the top-N most frequent SIDs on a complete regular grid.
+
+    When ``selection_end`` or ``train_ratio`` is supplied, SIDs are ranked strictly from
+    alerts within the training horizon to prevent test-period selection leakage while
+    still emitting counts across the full regular capture grid.
+    """
     _validate_alerts(alerts)
     _validate_frequency(freq)
     _validate_positive_int(n_sids, "n_sids")
+    _validate_non_negative_int(lookback, "lookback")
+
+    if selection_end is not None and train_ratio is not None:
+        msg = "Specify at most one of selection_end or train_ratio"
+        raise ValueError(msg)
+    if train_ratio is not None:
+        _validate_train_ratio(train_ratio)
+        _validate_val_ratio(val_ratio, train_ratio)
+    elif val_ratio != 0.0:
+        msg = "val_ratio may only be non-zero when train_ratio is provided"
+        raise ValueError(msg)
 
     normalized_sids = _normalize_sids(alerts["SID"])
     valid = (
@@ -294,8 +336,53 @@ def select_top_sids(
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
 
+    pl_freq = _POLARS_FREQ[freq]
+    dt_dtype = valid.schema["Date"]
+    if not isinstance(dt_dtype, pl.Datetime):
+        msg = f"alerts['Date'] must have a datetime dtype, got {dt_dtype}"
+        raise ValueError(msg)
+
+    bounds_df = valid.select(
+        pl.col("Date").dt.truncate(pl_freq).min().alias("start"),
+        pl.col("Date").dt.truncate(pl_freq).max().alias("end"),
+    )
+    start_ts = bounds_df["start"][0]
+    end_ts = bounds_df["end"][0]
+    if not isinstance(start_ts, datetime) or not isinstance(end_ts, datetime):
+        msg = "alerts contains no valid Date/SID rows"
+        raise ValueError(msg)
+
+    if selection_end is not None:
+        ranking_pool = valid.filter(pl.col("Date") <= selection_end)
+    elif train_ratio is not None:
+        regular_dates = pl.datetime_range(
+            start=start_ts,
+            end=end_ts,
+            interval=pl_freq,
+            time_unit=dt_dtype.time_unit,
+            time_zone=dt_dtype.time_zone,
+            eager=True,
+        )
+        min_samples = 3 if val_ratio > 0.0 else 2
+        n_samples = len(regular_dates) - lookback
+        if n_samples < min_samples:
+            msg = (
+                f"regular grid ({len(regular_dates)} buckets) with lookback={lookback} "
+                f"must yield at least {min_samples} supervised samples"
+            )
+            raise ValueError(msg)
+        train_end_idx, _ = _compute_train_val_indices(n_samples, train_ratio, val_ratio)
+        cutoff_bucket = regular_dates[lookback + train_end_idx - 1]
+        ranking_pool = valid.filter(pl.col("Date").dt.truncate(pl_freq) <= cutoff_bucket)
+    else:
+        ranking_pool = valid
+
+    if ranking_pool.is_empty():
+        msg = "No alerts fall within the SID selection horizon"
+        raise ValueError(msg)
+
     top_sids = (
-        valid.lazy()
+        ranking_pool.lazy()
         .group_by("SID")
         .agg(pl.len().alias("count"))
         .sort(["count", "SID"], descending=[True, False])
@@ -304,17 +391,6 @@ def select_top_sids(
         .to_list()
     )
     if not top_sids:
-        msg = "alerts contains no valid Date/SID rows"
-        raise ValueError(msg)
-
-    pl_freq = _POLARS_FREQ[freq]
-    bounds_df = valid.select(
-        pl.col("Date").dt.truncate(pl_freq).min().alias("start"),
-        pl.col("Date").dt.truncate(pl_freq).max().alias("end"),
-    )
-    start_ts = bounds_df["start"][0]
-    end_ts = bounds_df["end"][0]
-    if not isinstance(start_ts, datetime) or not isinstance(end_ts, datetime):
         msg = "alerts contains no valid Date/SID rows"
         raise ValueError(msg)
 
@@ -561,13 +637,7 @@ def prepare_forecast_split(
         raise ValueError(msg)
 
     row_pos = raw_reframed["_row_pos"]
-    if val_ratio > 0.0:
-        train_end_idx = max(1, min(round(train_ratio * n_samples), n_samples - 2))
-        val_count = max(1, round(val_ratio * n_samples))
-        val_end_idx = min(train_end_idx + val_count, n_samples - 1)
-    else:
-        train_end_idx = _compute_split_index(n_samples, train_ratio, subject="supervised samples")
-        val_end_idx = train_end_idx
+    train_end_idx, val_end_idx = _compute_train_val_indices(n_samples, train_ratio, val_ratio)
 
     last_train_row = int(row_pos[train_end_idx - 1])
     scaler = ArcsinhScaler(min_scale=1.0, clip_non_negative=True).fit(

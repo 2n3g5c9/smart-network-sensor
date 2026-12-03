@@ -15,15 +15,21 @@ from matplotlib.patches import Rectangle
 
 import smart_network_sensor as sns_pkg
 from smart_network_sensor.anomalies import AnomalyWindow
-from smart_network_sensor.model import LSTMForecaster, TrainingResult
+from smart_network_sensor.conformal import ConformalConfig, detect_conformal_anomalies
+from smart_network_sensor.correlation import correlate_episodes, score_alert_risk
+from smart_network_sensor.model import LSTMForecaster, QuantileForecast, TrainingResult
 from smart_network_sensor.plotting import (
     PLOT_STYLE,
     apply_plot_style,
     plot_anomalies,
+    plot_conformal_pvalues,
+    plot_episodes_overview,
     plot_prediction_error,
+    plot_quantile_fan,
     plot_sid_timeseries,
     plot_training_history,
 )
+from smart_network_sensor.reporting import summarize_escalation
 
 
 def _date_range(
@@ -595,6 +601,148 @@ def test_plot_helpers_close_figure_on_post_subplots_exception(
     assert plt.get_fignums() == []
 
 
+def test_upgraded_and_new_plotting_helpers() -> None:
+    dates = _date_range(datetime(2026, 1, 1), 12)
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "100": [1.0, 2.0, 0.0, 0.0, 3.0, 5.0, 2.0, 4.0, 50.0, 3.0, 2.0, 1.0],
+            "200": [1.0, 1.0, 0.0, 0.0, 1.0, 2.0, 1.0, 1.0, 10.0, 1.0, 1.0, 1.0],
+            "300": [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+        }
+    )
+    labels = {"100": "SID 100: Scan", "200": "SID 200: Exploit", "300": "SID 300: Ping"}
+
+    fig_ts = plot_sid_timeseries(
+        df,
+        title="Highlighted SIDs",
+        ylabel="Alerts / hour",
+        highlight_top=2,
+        sid_labels=labels,
+        split_dates=[("Val", dates[6]), ("Test", dates[8])],
+        outage_spans=[(dates[2], dates[3], "2h gap")],
+    )
+    try:
+        fig_ts.canvas.draw()
+        ax = fig_ts.axes[0]
+        assert ax.get_ylabel() == "Alerts / hour"
+        legend = ax.get_legend()
+        assert legend is not None
+        assert len(legend.get_texts()) == 2
+    finally:
+        plt.close(fig_ts)
+
+    res = _make_training_result(train_losses=[0.5, 0.3, 0.25], val_losses=[0.6, 0.35, 0.4])
+    fig_hist = plot_training_history(res, mark_best=True)
+    try:
+        fig_hist.canvas.draw()
+        legend = fig_hist.axes[0].get_legend()
+        assert legend is not None
+        assert any("best val" in t.get_text() for t in legend.get_texts())
+    finally:
+        plt.close(fig_hist)
+
+    q50 = np.full((12, 3), 1.5, dtype=np.float64)
+    q90 = np.full((12, 3), 3.0, dtype=np.float64)
+    q99 = np.full((12, 3), 5.0, dtype=np.float64)
+    q_forecast = QuantileForecast(
+        median=q50,
+        quantiles=np.stack([q50, q90, q99], axis=-1),
+        levels=(0.5, 0.9, 0.99),
+    )
+    fig_fan = plot_quantile_fan(df, q_forecast, top_k=2, sid_labels=labels, ylabel="Alerts / hour")
+    try:
+        fig_fan.canvas.draw()
+        assert len(fig_fan.axes) == 2
+    finally:
+        plt.close(fig_fan)
+
+    conformal = detect_conformal_anomalies(
+        df.slice(6),
+        QuantileForecast(
+            median=q50[6:],
+            quantiles=np.stack([q50[6:], q90[6:], q99[6:]], axis=-1),
+            levels=(0.5, 0.9, 0.99),
+        ),
+        freq="h",
+        cal_actual=df.slice(0, 6),
+        cal_predicted=QuantileForecast(
+            median=q50[:6],
+            quantiles=np.stack([q50[:6], q90[:6], q99[:6]], axis=-1),
+            levels=(0.5, 0.9, 0.99),
+        ),
+        config=ConformalConfig(alpha=0.05, regime_aware=False),
+    )
+    fig_anom = plot_anomalies(
+        df.slice(6),
+        conformal.anomalies,
+        global_p_values=conformal.global_p_values,
+        alpha=0.05,
+        freq="h",
+        log_scale=True,
+        highlight_top=2,
+        sid_labels=labels,
+        ylabel="Alerts / hour",
+    )
+    try:
+        fig_anom.canvas.draw()
+        assert fig_anom.axes[0].get_yscale() == "symlog"
+    finally:
+        plt.close(fig_anom)
+
+    fig_p = plot_conformal_pvalues(conformal, alpha=0.05, annotate_top=2, sid_labels=labels)
+    try:
+        fig_p.canvas.draw()
+    finally:
+        plt.close(fig_p)
+
+    alerts = pl.DataFrame(
+        [
+            {
+                "Date": dates[8],
+                "GID": "1",
+                "SID": "100",
+                "Rev": "1",
+                "Description": "Scan Burst",
+                "Classification": "Recon",
+                "Priority": "1",
+                "IPsrc": "10.0.0.1",
+                "Psrc": "50000",
+                "IPdst": "192.168.1.10",
+                "Pdst": "443",
+            },
+            {
+                "Date": dates[9],
+                "GID": "1",
+                "SID": "200",
+                "Rev": "1",
+                "Description": "Routine Ping",
+                "Classification": "Misc",
+                "Priority": "3",
+                "IPsrc": "10.0.0.2",
+                "Psrc": None,
+                "IPdst": "192.168.1.11",
+                "Pdst": None,
+            },
+        ]
+    )
+    risk = score_alert_risk(alerts, freq="h")
+    episodes = correlate_episodes(alerts, risk_scores=risk, test_start=dates[8])
+    esc_tbl = summarize_escalation(alerts, risk_scores=risk, test_start=dates[8])
+    fig_ep = plot_episodes_overview(episodes, risk_threshold=0.52, escalation_breakdown=esc_tbl)
+    try:
+        fig_ep.canvas.draw()
+        assert len(fig_ep.axes) == 2
+    finally:
+        plt.close(fig_ep)
+
+    fig_ep_empty = plot_episodes_overview(episodes.head(0), risk_threshold=0.52)
+    try:
+        fig_ep_empty.canvas.draw()
+    finally:
+        plt.close(fig_ep_empty)
+
+
 def test_public_package_exports() -> None:
     expected = {
         "ALERT_COLUMNS",
@@ -607,11 +755,13 @@ def test_public_package_exports() -> None:
         "ConformalConfig",
         "ConformalResult",
         "EpisodeSummary",
+        "FDRControl",
         "Frequency",
         "LSTMForecaster",
         "PValueCombination",
         "QuantileForecast",
         "QuantileForecaster",
+        "QuantileSplitEvaluation",
         "QuantileTrainingConfig",
         "RiskWeights",
         "SupervisedSplit",
@@ -620,10 +770,14 @@ def test_public_package_exports() -> None:
         "aggregate_by_sid",
         "aggregate_meta_alerts",
         "apply_plot_style",
+        "build_sid_labels",
         "compute_rmse",
+        "configure_notebook_display",
         "correlate_episodes",
         "detect_anomalies",
         "detect_conformal_anomalies",
+        "evaluate_quantile_split",
+        "format_episodes_table",
         "parse_snort3_json",
         "parse_sotm34",
         "parse_suricata_eve",
@@ -631,25 +785,32 @@ def test_public_package_exports() -> None:
         "parse_usma_cdx",
         "plot_anomalies",
         "plot_conformal_pvalues",
+        "plot_episodes_overview",
         "plot_prediction_error",
+        "plot_quantile_fan",
         "plot_sid_timeseries",
         "plot_training_history",
         "predict_forecaster",
         "predict_quantile_forecaster",
         "prepare_forecast_split",
         "prepare_lstm_split",
+        "resolve_data_path",
         "scale_series",
         "score_alert_risk",
         "select_top_sids",
         "series_to_supervised",
         "split_train_test",
+        "summarize_capture",
+        "summarize_conformal",
         "summarize_episodes",
+        "summarize_escalation",
         "summarize_meta_alerts",
+        "top_sids_table",
         "train_forecaster",
         "train_quantile_forecaster",
     }
 
-    assert len(expected) == 50
+    assert len(expected) == 63
     assert len(sns_pkg.__all__) == len(set(sns_pkg.__all__))
     assert set(sns_pkg.__all__) == expected
     for name in expected:
