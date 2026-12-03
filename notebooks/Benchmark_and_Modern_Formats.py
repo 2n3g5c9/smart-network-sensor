@@ -52,6 +52,7 @@ from smart_network_sensor import (
     parse_suricata_eve,
     parse_threatglass,
     parse_usma_cdx,
+    plot_forecast_benchmark,
     predict_forecaster,
     prepare_forecast_split,
     resolve_data_path,
@@ -326,30 +327,7 @@ forecast_bench = pl.DataFrame(forecast_rows)
 forecast_bench
 
 # %%
-fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.0))
-model_cols = ["Quantile RMSE", "Persistence RMSE", "Train Median RMSE", "LSTM RMSE"]
-short_labels = ["Quantile\n(v0.3)", "Persistence\ny(t-1)", "Train\nMedian", "LSTM\n(legacy)"]
-bar_colors = ["#0072b2", "#56b4e9", "#999999", "#d55e00"]
-
-for ax, row in zip(axes, forecast_bench.iter_rows(named=True), strict=True):
-    vals = [float(row[col]) for col in model_cols]
-    bars = ax.bar(short_labels, vals, color=bar_colors, alpha=0.88)
-    ax.set_title(f"{row['Capture']} ({row['Freq']})")
-    ax.set_ylabel("Test RMSE (per-SID avg)")
-    top_y = max(vals) * 1.18
-    ax.set_ylim(0.0, top_y)
-    for bar, val in zip(bars, vals, strict=True):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2.0,
-            val + top_y * 0.02,
-            f"{val:.2f}",
-            ha="center",
-            va="bottom",
-            fontsize="small",
-        )
-
-fig.suptitle("Leak-Free Test RMSE Across Public NIDS Captures (Lower Is Better)", fontsize="large")
-fig.tight_layout()
+plot_forecast_benchmark(forecast_bench)
 plt.show()
 
 # %% [markdown]

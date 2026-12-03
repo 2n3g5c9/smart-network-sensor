@@ -46,15 +46,21 @@ from smart_network_sensor.parsers import (
     resolve_data_path,
 )
 from smart_network_sensor.plotting import (
+    EDITORIAL_RC,
     PLOT_STYLE,
+    SERIES_PALETTE,
+    THEME_COLORS,
+    add_figure_header,
     apply_plot_style,
     plot_anomalies,
     plot_conformal_pvalues,
     plot_episodes_overview,
+    plot_forecast_benchmark,
     plot_prediction_error,
     plot_quantile_fan,
     plot_sid_timeseries,
     plot_training_history,
+    style_ax,
 )
 from smart_network_sensor.reporting import (
     QuantileSplitEvaluation,
@@ -82,9 +88,12 @@ from smart_network_sensor.timeseries import (
 
 __all__ = [
     "ALERT_COLUMNS",
+    "EDITORIAL_RC",
     "EPISODE_COLUMNS",
     "META_ALERT_COLUMNS",
     "PLOT_STYLE",
+    "SERIES_PALETTE",
+    "THEME_COLORS",
     "AlertSummary",
     "AnomalyWindow",
     "ArcsinhScaler",
@@ -103,6 +112,7 @@ __all__ = [
     "SupervisedSplit",
     "TrainingConfig",
     "TrainingResult",
+    "add_figure_header",
     "aggregate_by_sid",
     "aggregate_meta_alerts",
     "apply_plot_style",
@@ -122,6 +132,7 @@ __all__ = [
     "plot_anomalies",
     "plot_conformal_pvalues",
     "plot_episodes_overview",
+    "plot_forecast_benchmark",
     "plot_prediction_error",
     "plot_quantile_fan",
     "plot_sid_timeseries",
@@ -136,6 +147,7 @@ __all__ = [
     "select_top_sids",
     "series_to_supervised",
     "split_train_test",
+    "style_ax",
     "summarize_capture",
     "summarize_conformal",
     "summarize_episodes",
