@@ -71,6 +71,12 @@ Open any notebook under `notebooks/`:
 - [notebooks/USMA_CDX_Network.ipynb](./notebooks/USMA_CDX_Network.ipynb) ([`.py`](./notebooks/USMA_CDX_Network.py))
 - [notebooks/Benchmark_and_Modern_Formats.ipynb](./notebooks/Benchmark_and_Modern_Formats.ipynb) ([`.py`](./notebooks/Benchmark_and_Modern_Formats.py)): cross-capture ablations and Suricata EVE / Snort 3 JSON ingestion
 
+Or triage a Snort / Suricata capture (plain text or `.gz`) directly from the terminal:
+
+```bash
+uv run smart-network-sensor data/examples/suricata_eve.jsonl --format suricata --top 10
+```
+
 ## 🔧 Development
 
 Shared parsing (Snort 2, Suricata EVE JSON, Snort 3 `alert_json`), regular-grid time-series framing (`ArcsinhScaler` and causal outage masking), PyTorch Huber-quantile (with ACI-CQR) and LSTM forecasters, pooled conformal anomaly detection (e-values & CUSUM), directed Risk-Based Alerting, GraphWeaver MITRE episode correlation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).

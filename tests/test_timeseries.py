@@ -608,8 +608,45 @@ def test_detect_outage_mask_and_prepare_forecast_split_masks_blackout_rows() -> 
 
     assert split_masked.outage_bucket_count == 30
     assert split_masked.train_weights is not None
-    assert int((split_masked.train_weights == 0.0).sum()) == 30
+    # 30 blackout target buckets + 4 post-blackout windows contaminated by lookback=4 zeros
+    assert int((split_masked.train_weights == 0.0).sum()) == 34
     assert split_unmasked.outage_bucket_count == 0
     assert split_unmasked.train_weights is None
     # Active-row scaler must reflect the true active mean (~8.6) rather than blackout-diluted (~4.5)
     assert scaler_masked.scales_[0] > scaler_unmasked.scales_[0] * 1.5
+
+
+def test_detect_outage_mask_positive_sum_arcsinh_inf_and_composite_gid_sid() -> None:
+    from smart_network_sensor._validation import validate_alerts_frame
+    from smart_network_sensor.timeseries import detect_outage_mask
+
+    # Signed canceling rows [+5, -5] have positive sum > 0 and must NOT be flagged as outage
+    signed = np.array([[5.0, -5.0]] * 6, dtype=np.float64)
+    assert not detect_outage_mask(signed, min_run=2).any()
+
+    # ArcsinhScaler and scale_series reject infinite values
+    inf_mat = np.array([[1.0, float("inf")], [2.0, 3.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="infinite"):
+        ArcsinhScaler().fit(inf_mat)
+    with pytest.raises(ValueError, match="infinite"):
+        scale_series(inf_mat)
+
+    # validate_alerts_frame works when Date is not in required and catches bad Date on empty frames
+    validate_alerts_frame(pl.DataFrame({"SID": ["1"]}), ("SID",))
+    empty_bad_date = pl.DataFrame(schema={"Date": pl.String(), "SID": pl.String()})
+    with pytest.raises(ValueError, match="datetime"):
+        validate_alerts_frame(empty_bad_date, ("Date", "SID"))
+
+    # Composite GID:SID prevents distinct generators sharing SID "4" from colliding
+    t0 = datetime(2026, 1, 1, 0, 0, 0)
+    colliding = pl.DataFrame(
+        {
+            "Date": [t0, t0, t0 + timedelta(hours=1), t0 + timedelta(hours=1)],
+            "GID": ["1", "119", "124", "129"],
+            "SID": ["4", "4", "4", "4"],
+        }
+    )
+    grouped, _ = aggregate_by_sid(colliding, min_periods=10)
+    assert set(grouped.columns) == {"Date", "4", "119:4", "124:4", "129:4"}
+    _, top_keys = select_top_sids(colliding, "h", n_sids=10)
+    assert set(top_keys) == {"4", "119:4", "124:4", "129:4"}

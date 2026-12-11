@@ -1,6 +1,6 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol, cast
 
 import polars as pl
 import pytest
@@ -489,3 +489,86 @@ def test_resolve_data_path_finds_bundled_and_temp_files(
 
     with pytest.raises(FileNotFoundError):
         resolve_data_path("data/does_not_exist_anywhere")
+
+
+def test_parse_sotm34_include_preprocessors_and_gzip_support(tmp_path: Path) -> None:
+    import gzip
+
+    log_text = (
+        "\n".join(
+            [
+                "Feb 25 12:23:54 bastion snort: [1:2003:8] MS-SQL Worm "
+                "[Classification: Misc Attack] [Priority: 2]: "
+                "{UDP} 61.185.28.41:1067 -> 11.11.79.89:1434",
+                "Feb 25 13:09:33 bastion snort: [111:2:1] (spp_stream4) possible EVASIVE RST "
+                "{TCP} 220.170.88.36:2997 -> 11.11.79.69:3128",
+                "Mar  2 00:09:01 bastion snort: [104:4:1] Spade: odd dest port: 1.0000 "
+                "{UDP} 129.49.7.3:53 -> 11.11.79.67:4588",
+            ]
+        )
+        + "\n"
+    )
+    plain = tmp_path / "sotm_preproc.log"
+    plain.write_text(log_text, encoding="utf-8")
+    gz_log = tmp_path / "sotm_preproc.log.gz"
+    gz_log.write_bytes(gzip.compress(log_text.encode("utf-8")))
+
+    default_df = parse_sotm34(plain, default_year=2005)
+    assert len(default_df) == 1
+    assert default_df["SID"].to_list() == ["2003"]
+
+    full_df = parse_sotm34(plain, default_year=2005, include_preprocessors=True)
+    assert len(full_df) == 3
+    assert full_df["GID"].to_list() == ["1", "111", "104"]
+    assert full_df["Priority"].to_list() == ["2", None, None]
+
+    # Transparent gzip decompression produces identical rows
+    gz_df = parse_sotm34(gz_log, default_year=2005, include_preprocessors=True)
+    assert gz_df.equals(full_df)
+
+    with pytest.raises(ValueError, match="include_preprocessors"):
+        parse_sotm34(plain, include_preprocessors=cast(Any, "yes"))
+
+
+def test_parse_snort3_json_handles_ipv6_ap_and_gzip(tmp_path: Path) -> None:
+    import gzip
+
+    payload = (
+        "\n".join(
+            [
+                '{"timestamp":"2026-03-15T09:30:00Z","gid":1,"sid":5001,"rev":1,'
+                '"msg":"IPv6 Bracketed","priority":1,'
+                '"src_ap":"[2001:db8::1]:54321","dst_ap":"[2001:db8::2]:443"}',
+                '{"timestamp":"2026-03-15T09:30:01Z","gid":1,"sid":5002,"rev":1,'
+                '"msg":"IPv6 Bare","priority":2,'
+                '"src_ap":"2001:db8::10","dst_ap":"2001:db8::20"}',
+                '{"timestamp":"2026-03-15T09:30:02Z","gid":1,"sid":5003,"rev":1,'
+                '"msg":"IPv6 Full Port","priority":2,'
+                '"src_ap":"2001:0db8:0000:0000:0000:0000:0000:0001:8080",'
+                '"dst_ap":"[2001:db8::9]"}',
+            ]
+        )
+        + "\n"
+    )
+    gz_path = tmp_path / "snort3_v6.jsonl.gz"
+    gz_path.write_bytes(gzip.compress(payload.encode("utf-8")))
+
+    df = parse_snort3_json(gz_path)
+    assert len(df) == 3
+    r0 = df.row(0, named=True)
+    assert r0["IPsrc"] == "2001:db8::1"
+    assert r0["Psrc"] == "54321"
+    assert r0["IPdst"] == "2001:db8::2"
+    assert r0["Pdst"] == "443"
+
+    r1 = df.row(1, named=True)
+    assert r1["IPsrc"] == "2001:db8::10"
+    assert r1["Psrc"] is None
+    assert r1["IPdst"] == "2001:db8::20"
+    assert r1["Pdst"] is None
+
+    r2 = df.row(2, named=True)
+    assert r2["IPsrc"] == "2001:0db8:0000:0000:0000:0000:0000:0001"
+    assert r2["Psrc"] == "8080"
+    assert r2["IPdst"] == "2001:db8::9"
+    assert r2["Pdst"] is None

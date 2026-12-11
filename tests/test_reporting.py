@@ -358,3 +358,68 @@ def test_reporting_handles_empty_frames() -> None:
     assert summarize_escalation(empty_alerts, risk_scores=empty_risk).is_empty()
     empty_eps = correlate_episodes(empty_alerts)
     assert format_episodes_table(empty_eps).is_empty()
+
+
+def test_top_sids_table_null_priority_and_html_table_dark_theme() -> None:
+    import pytest
+
+    from smart_network_sensor import (
+        RiskWeights,
+        plot_theme,
+        priority_badge_styles,
+        summarize_risk_quality,
+    )
+    from smart_network_sensor._theme import DARK_THEME_COLORS
+
+    # Null Priority/Description must not beat "1" or real text during aggregation
+    df_nulls = pl.DataFrame(
+        {
+            "Date": [datetime(2026, 1, 1), datetime(2026, 1, 2)],
+            "GID": ["1", "1"],
+            "SID": ["100", "100"],
+            "Priority": [None, "1"],
+            "Description": [None, "Real Exploit"],
+            "IPsrc": ["1.1.1.1", "1.1.1.2"],
+            "IPdst": ["2.2.2.2", "2.2.2.2"],
+        }
+    )
+    top_tbl = top_sids_table(df_nulls)
+    assert top_tbl["Priority"][0] == "1"
+    assert top_tbl["Description"][0] == "Real Exploit"
+
+    # HtmlTable card background and dark-mode styling via explicit theme and plot_theme()
+    html_light = render_table(
+        top_tbl,
+        title="Light Table",
+        badge_columns={"Priority": priority_badge_styles("light")},
+    ).to_html()
+    assert "background:#FFFFFF" in html_light
+
+    with plot_theme("dark"):
+        html_dark = render_table(
+            top_tbl,
+            title="Dark Table",
+            badge_columns={"Priority": priority_badge_styles("light")},
+        ).to_html()
+    assert f"background:{DARK_THEME_COLORS['canvas']}" in html_dark
+    assert f"background:{DARK_THEME_COLORS['danger_soft']}" in html_dark
+
+    # summarize_risk_quality handles rule_level-only weights and validates score length
+    alerts = _make_synthetic_alerts(total_hours=12, burst_hour=10)
+    rule_only = RiskWeights(
+        variety_1h=0.0,
+        peer_fan_1h=0.0,
+        accumulation_1m=0.0,
+        rule_level=1.0,
+        rarity_1d=0.0,
+        conformal_surprise=0.0,
+    )
+    scores = score_alert_risk(alerts, weights=rule_only)
+    rq = summarize_risk_quality(alerts, risk_scores=scores, weights=rule_only)
+    rq_map = dict(rq.iter_rows())
+    assert rq_map["Behavioral-only AUROC (rule_level=0)"] == "N/A (rule_level=100%)"
+
+    with pytest.raises(ValueError, match="Length mismatch"):
+        summarize_escalation(alerts, risk_scores=scores.head(1))
+    with pytest.raises(ValueError, match="Length mismatch"):
+        summarize_risk_quality(alerts, risk_scores=scores.head(1))

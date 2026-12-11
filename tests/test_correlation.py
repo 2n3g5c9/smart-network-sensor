@@ -367,3 +367,49 @@ def test_periodicity_infra_damping_hub_exclusion_and_mitre_kill_chain() -> None:
         joint_time_cosine=False,
     )
     assert len(unguarded) == 1
+
+
+def test_composite_gid_sid_prevents_rarity_bleed_and_episode_sid_collision() -> None:
+    t0 = datetime(2026, 8, 1, 0, 0, 0)
+    # 24 hours of benign TCP PAWS noise on GID 129, SID 4
+    rows: list[dict[str, object]] = [
+        {
+            "Date": t0 + timedelta(hours=h, minutes=1),
+            "GID": "129",
+            "SID": "4",
+            "Rev": "1",
+            "Description": "TCP Timestamp is outside of PAWS window",
+            "Classification": "Misc activity",
+            "Priority": "3",
+            "IPsrc": "10.0.0.10",
+            "Psrc": "40000",
+            "IPdst": "10.0.0.20",
+            "Pdst": "80",
+        }
+        for h in range(24)
+    ]
+    # Hour 25: rare SMTP buffer overflow on GID 124, SAME numeric SID 4!
+    test_ts = t0 + timedelta(hours=25)
+    rows.append(
+        {
+            "Date": test_ts,
+            "GID": "124",
+            "SID": "4",
+            "Rev": "1",
+            "Description": "(smtp) Attempted specific command buffer overflow",
+            "Classification": "Attempted Admin",
+            "Priority": "1",
+            "IPsrc": "198.51.100.9",
+            "Psrc": "55555",
+            "IPdst": "10.0.0.25",
+            "Pdst": "25",
+        }
+    )
+    alerts = pl.DataFrame(rows)
+    scores = score_alert_risk(alerts, freq="h")
+    # GID 124:4 must NOT inherit chronic rarity=0 from GID 129:4
+    assert float(scores[-1]) > float(scores[-2]) + 0.30
+
+    episodes = correlate_episodes(alerts, risk_scores=scores, test_start=test_ts)
+    assert len(episodes) == 1
+    assert episodes["sid_sequence"][0].to_list() == ["124:4"]

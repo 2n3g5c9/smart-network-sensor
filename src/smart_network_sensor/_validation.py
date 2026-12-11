@@ -78,11 +78,47 @@ def validate_alerts_frame(
     if missing:
         msg = f"alerts is missing required columns: {', '.join(missing)}"
         raise ValueError(msg)
-    if (require_non_empty or not alerts.is_empty()) and not isinstance(
-        alerts.schema["Date"], pl.Datetime
-    ):
+    if "Date" in required and not isinstance(alerts.schema["Date"], pl.Datetime):
         msg = f"alerts['Date'] must have a datetime dtype, got {alerts.schema['Date']}"
         raise ValueError(msg)
+
+
+def _normalize_string_series(series: pl.Series, name: str) -> pl.Series:
+    if series.dtype == pl.Object:
+        return pl.Series(
+            name,
+            [None if is_missing(v) else str(v) for v in series.to_list()],
+            dtype=pl.String,
+        )
+    if series.dtype.is_float():
+        return series.fill_nan(None).cast(pl.String).alias(name)
+    return series.cast(pl.String).alias(name)
+
+
+def normalize_signature_keys(alerts: pl.DataFrame) -> pl.Series:
+    """Return collision-free canonical signature keys (``SID`` for GID 1, ``GID:SID`` otherwise).
+
+    Standard Snort/Suricata rules use ``GID == "1"`` and keep compact bare ``SID`` keys
+    (e.g., ``"2003"``). Preprocessor and decoder alerts (``GID != "1"``) are prefixed as
+    ``"<GID>:<SID>"`` (e.g., ``"124:4"`` vs. ``"129:4"``) so distinct generators sharing
+    a numeric SID never collide.
+    """
+    sids = _normalize_string_series(alerts["SID"], "SID")
+    if "GID" not in alerts.columns:
+        return sids
+    gids = _normalize_string_series(alerts["GID"], "GID")
+    return pl.DataFrame({"GID": gids, "SID": sids}).select(
+        pl.when(
+            pl.col("SID").is_not_null()
+            & pl.col("GID").is_not_null()
+            & (pl.col("GID") != "")
+            & (pl.col("GID") != "1")
+            & ~pl.col("SID").str.contains(":", literal=True)
+        )
+        .then(pl.col("GID") + pl.lit(":") + pl.col("SID"))
+        .otherwise(pl.col("SID"))
+        .alias("SID")
+    )["SID"]
 
 
 def validate_datetime_column(

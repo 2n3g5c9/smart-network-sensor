@@ -23,9 +23,9 @@
 # | At a glance | Outcome |
 # | :--- | :--- |
 # | **Capture scope** | 47,848 raw alerts · 77 unique SIDs · 34d 11h hourly grid (226h sensor blackout) |
-# | **Forecasting & ACI-CQR** | Outage-masked `QuantileForecaster` cuts test RMSE by **21.4%** vs. persistence (`5.553` vs. `7.065`); `q99` **98.95%** (`99.04%` ACI-CQR) |
-# | **Exact conformal + CUSUM** | **7 / 50** SIDs flagged with **0 extrapolated ranks** (100% finite-sample); sensor-wide e-value (`1/281`) & CUSUM (`3/281`, peak `M=103.67`) |
-# | **RBA & SOC compression** | Bypass-free **AUROC 0.9769** (behavioral-only **0.9407**); **19,774** alerts → **81** episodes (**99.59%** reduction, **17** multi-stage, **100%** P1 recall) |
+# | **Forecasting & ACI-CQR** | Outage-masked `QuantileForecaster` cuts test RMSE by **21.3%** vs. persistence (`5.556` vs. `7.065`); `q99` **98.75%** (`99.02%` ACI-CQR) |
+# | **Exact conformal + CUSUM** | **6 / 50** SIDs flagged with **0 extrapolated ranks** (100% finite-sample); sensor-wide e-value (`1/281`) & CUSUM (`4/281`, peak `M=135.91`) |
+# | **RBA & SOC compression** | Bypass-free **AUROC 0.9772** (behavioral-only **0.9413**); **19,774** alerts → **84** episodes (**99.58%** reduction, **16** multi-stage, **100%** P1 recall) |
 # | **Standout incidents** | Multi-stage WebDAV/HTTP exploit sweeps (`2005-03-24`), MySQL bot scan (`2005-03-26`), CodeRed v2 / `cmd.exe` attacks |
 #
 # **Pipeline:** `1. Profile` → `2. Causal Split` → `3. Quantile Forecast` → `4. Conformal Detection` → `5. Risk & Episodes` → `6. SOC Takeaways`
@@ -194,13 +194,13 @@ reporting.render_table(
 
 # %% [markdown]
 # ### Tail coverage calibration (overall, non-zero & ACI-CQR)
-# Zero-inflated hourly grids inflate overall `q50` coverage (`90.11%`), so inspecting **Non-Zero (%)** conditional coverage alongside **ACI-CQR (%)** verifies real burst readiness. Masking the 226-hour blackout achieves **`98.95%`** raw `q99` coverage (**`93.59%` non-zero**), and online ACI-CQR calibrates it to **`99.04%`**.
+# Zero-inflated hourly grids inflate overall `q50` coverage (`90.18%`), so inspecting **Non-Zero (%)** conditional coverage alongside **ACI-CQR (%)** verifies real burst readiness. Masking both blackout targets and lookback-contaminated recovery windows achieves **`98.75%`** raw `q99` coverage (**`92.42%` non-zero**), and online ACI-CQR calibrates it to **`99.02%`**.
 
 # %%
 reporting.render_table(
     eval_res.quantile_calibration,
     title="Empirical & ACI-CQR Quantile Coverage on Test Horizon",
-    subtitle="Causal blackout masking closes the raw q99 gap (-0.05 pp); online ACI-CQR tracks 99.04%",
+    subtitle="Causal blackout masking holds raw q99 within -0.25 pp; online ACI-CQR tracks 99.02%",
     formats={
         "Nominal (%)": "{:.1f}%",
         "Empirical (%)": "{:.2f}%",
@@ -361,6 +361,6 @@ summary
 
 # %% [markdown]
 # ## 6. Key findings & takeaways
-# - **Causal blackout masking & ACI-CQR:** Excluding the 226-hour logging blackout (`2005-03-01` → `2005-03-11`) strictly inside the training horizon cuts test RMSE to `5.553` (**+21.4%** skill vs. persistence), achieves **`98.95%`** raw `q99` coverage (**`93.59%`** on non-zero bursts), and calibrates to **`99.04%`** under online ACI-CQR.
-# - **Extrapolation-free conformal & sequential CUSUM:** Cross-channel pooled diurnal calibration eliminates ad-hoc exponential tail extrapolation (`0 / 13` extrapolated flags across `7` BH-flagged SIDs), keeps sensor-wide dependence-free e-values calibrated (`1 / 281`, `0.4%` at `alpha=2%`), and catches multi-hour assault waves via the Conformal CUSUM e-detector (`3 / 281` hours, peak `M = 103.67`).
-# - **Honest RBA & multi-stage SOC triage:** Directed SID variety and peer fan-out achieve **0.9769** bypass-free Priority-1 AUROC (**`0.9407`** behavioral-only with `rule_level=0`, `87.9%` risk-only P1 recall at just `3.4%` non-P1 escalation). GraphWeaver joint Time-Cosine correlation compresses **19,774** alerts into **81** episodes (**99.59%** reduction, `31` singletons), surfacing **17 multi-stage ATT&CK incidents** (`Init Access → Execution`, `Recon → Init Access → Execution`) with **100.0% Priority-1 recall**.
+# - **Causal blackout masking & ACI-CQR:** Excluding the 226-hour logging blackout (`2005-03-01` → `2005-03-11`) and its 24 lookback-contaminated post-blackout recovery windows strictly inside the training horizon cuts test RMSE to `5.556` (**+21.3%** skill vs. persistence), achieves **`98.75%`** raw `q99` coverage (**`92.42%`** on non-zero bursts), and calibrates to **`99.02%`** under online ACI-CQR.
+# - **Extrapolation-free conformal & sequential CUSUM:** Cross-channel pooled diurnal calibration eliminates ad-hoc exponential tail extrapolation (`0 / 8` extrapolated flags across `6` BH-flagged SIDs), keeps sensor-wide dependence-free e-values calibrated (`1 / 281`, `0.4%` at `alpha=2%`), and catches multi-hour assault waves via the Conformal CUSUM e-detector (`4 / 281` hours, peak `M = 135.91`).
+# - **Honest RBA & multi-stage SOC triage:** Directed SID variety and peer fan-out achieve **0.9772** bypass-free Priority-1 AUROC (**`0.9413`** behavioral-only with `rule_level=0`, `87.3%` risk-only P1 recall at just `3.4%` non-P1 escalation). GraphWeaver joint Time-Cosine correlation compresses **19,774** alerts into **84** episodes (**99.58%** reduction, `34` singletons), surfacing **16 multi-stage ATT&CK incidents** (`Init Access → Execution`, `Recon → Init Access → Execution`) with **100.0% Priority-1 recall**.

@@ -17,14 +17,14 @@
 # %% [markdown]
 # # USMA CDX Network: NSA Cyber Defense Exercise Capture
 #
-# End-to-end NIDS analysis of the NSA capture from the **United States Military Academy Cyber Defense Exercise (CDX)** (`25,742` multi-line Snort full alerts across `93` hours, `644` unique SIDs).
+# End-to-end NIDS analysis of the NSA capture from the **United States Military Academy Cyber Defense Exercise (CDX)** (`25,742` multi-line Snort full alerts across `93` hours, `649` unique `GID:SID` signatures).
 # Because the exercise lasts under four days (`93` hourly buckets), choosing a validation split wide enough to populate both daytime (`08-19h`) and nighttime (`20-07h`) conformal buffers is essential.
 #
 # | At a glance | Outcome |
 # | :--- | :--- |
-# | **Capture scope** | 25,742 raw alerts · 644 unique SIDs · 93 hourly buckets (14h overnight exercise pause) |
-# | **Forecasting & ACI-CQR** | `QuantileForecaster` beats persistence by **+7.9%** RMSE (`1.442` vs. `1.565`) and LSTM by **+69.3%**; `q99` **99.76%** (`99.88%` ACI-CQR) |
-# | **Bypass-free RBA** | **AUROC 0.8709**, **AUPRC 0.5094**, **90.0%** risk-only P1 recall via periodicity damping + directed peer fan-in |
+# | **Capture scope** | 25,742 raw alerts · 649 unique `GID:SID` signatures · 93 hourly buckets (14h overnight exercise pause) |
+# | **Forecasting & ACI-CQR** | `QuantileForecaster` beats persistence by **+8.0%** RMSE (`1.440` vs. `1.565`) and LSTM by **+66.8%**; `q99` **99.76%** (`99.88%` ACI-CQR) |
+# | **Bypass-free RBA** | **AUROC 0.8713**, **AUPRC 0.5017**, **90.0%** risk-only P1 recall via periodicity damping + directed peer fan-in |
 # | **SOC compression** | **3,539** test alerts → **18** focused wave episodes (**99.49%** reduction, **9** multi-stage, **100.00%** P1 recall) |
 # | **Standout incidents** | Morning red-team assault waves (`09:38 → 12:34`): ClamAV SMTP RCE, `admin.php` sweeps, SQLi, and IIS Unicode probes |
 #
@@ -357,5 +357,5 @@ summary
 # %% [markdown]
 # ## 6. Key findings & takeaways
 # - **Honest finite-sample conformal boundaries:** With only `20` validation hours (`11` active, `9` quiet), the exact pooled BH threshold $1/(m_{\text{regime}} \cdot K + 1) \le \alpha/K$ requires $m_{\text{regime}} \ge 1/\alpha = 50$ buckets. Removing ad-hoc exponential tail extrapolation avoids fabricated p-values (`0` extrapolated flags) while preserving exact Type-I error validity.
-# - **Periodicity damping & directed fan-in:** In the 25-hour test horizon, `45.4%` of raw alerts (`1,607 / 3,539`) are clockwork `29.55s` PIM multicast hellos (`224.0.0.13`, `CV=0.01`), while `91%` of Priority-1 alerts (`438`) are single-SID distributed ClamAV SMTP attacks (`189` sources → `7.204.241.161`). Periodicity + multicast damping crushes PIM noise to `~0.07` and directed peer fan-in achieves **0.8709 bypass-free RBA AUROC**, **0.5094 AUPRC**, and **90.0% risk-only P1 recall** without relying on the P1 floor bypass.
+# - **Periodicity damping & directed fan-in:** In the 25-hour test horizon, `45.4%` of raw alerts (`1,607 / 3,539`) are clockwork `29.55s` PIM multicast hellos (`224.0.0.13`, `CV=0.01`), while `91%` of Priority-1 alerts (`438`) are single-SID distributed ClamAV SMTP attacks (`189` sources → `7.204.241.161`). Periodicity + multicast damping crushes PIM noise to `~0.07` and directed peer fan-in achieves **0.8713 bypass-free RBA AUROC**, **0.5017 AUPRC**, and **90.0% risk-only P1 recall** without relying on the P1 floor bypass.
 # - **Multi-stage wave reconstruction:** Joint Time-Cosine correlation compresses `3,539` test alerts into **`18` focused episodes (`99.49%` reduction, `9` multi-stage `Recon → Execution` incidents, `100.0%` P1 recall)** across `WEB-PHP admin.php`, Poison Null Byte, SQL injection, IIS `cmd.exe`, and ClamAV SMTP exploitation.

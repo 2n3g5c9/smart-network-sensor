@@ -240,7 +240,7 @@ def test_conformal_symmetric_quantile_levels_and_sparse_100_sid_fisher() -> None
         levels=(0.1, 0.5, 0.9),
     )
 
-    res = detect_conformal_anomalies(
+    res_fisher = detect_conformal_anomalies(
         test_actual,
         test_q,
         freq="h",
@@ -248,9 +248,28 @@ def test_conformal_symmetric_quantile_levels_and_sparse_100_sid_fisher() -> None
         cal_predicted=cal_q,
         config=ConformalConfig(alpha=0.02, combination="fisher"),
     )
-    assert "1001" not in res.anomalies
-    assert "1000" in res.anomalies
-    assert float(res.global_p_values[2]) < 0.01
+    assert "1001" not in res_fisher.anomalies
+    assert "1000" in res_fisher.anomalies
+    # Exact df=2*K (200) Fisher does NOT inflate Type-I error on 1 active channel among 100
+    assert float(res_fisher.global_p_values[2]) > 0.5
+
+    # Sparse-sensitive harmonic/e_value combinations detect the single-SID surge cleanly
+    res_hmp = detect_conformal_anomalies(
+        test_actual,
+        test_q,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_q,
+        config=ConformalConfig(alpha=0.02, combination="harmonic"),
+    )
+    assert float(res_hmp.global_p_values[2]) < 0.01
+
+    # Verify Fisher exact full-df multiplicity control directly (1 channel p=0.02 among 50)
+    from smart_network_sensor.conformal import _combine_global_pvalues
+
+    p_one = np.ones((1, 50), dtype=np.float64)
+    p_one[0, 0] = 0.02
+    assert float(_combine_global_pvalues(p_one, np.ones(1), "fisher")[0]) > 0.99
 
 
 def test_conformal_fdr_control_bh_suppresses_borderline_noise_and_keeps_true_spike() -> None:

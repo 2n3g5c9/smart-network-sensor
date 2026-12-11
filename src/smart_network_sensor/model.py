@@ -3,6 +3,7 @@
 import copy
 import itertools
 import math
+from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -765,11 +766,10 @@ def calibrate_quantile_aci(
 
         val_res = val_y_space - val_q_space
         test_res = test_y_space - test_q_space
-        history = val_res.ravel().tolist()
-        if len(history) > max_entries:
-            history = history[-max_entries:]
+        history: deque[float] = deque(val_res.ravel().tolist(), maxlen=max_entries)
 
         alpha_target = 1.0 - float(level)
+        alpha_floor = min(0.0005, 0.5 * alpha_target)
         alpha_t = alpha_target
         cal_space = np.empty_like(test_q_space)
 
@@ -784,11 +784,9 @@ def calibrate_quantile_aci(
 
             cal_space[t_idx] = test_q_space[t_idx] + margin
             err_t = float(np.mean(test_y_space[t_idx] > cal_space[t_idx] + 1e-9))
-            alpha_t = float(np.clip(alpha_t + gamma * (alpha_target - err_t), 0.0005, 0.5))
+            alpha_t = float(np.clip(alpha_t + gamma * (alpha_target - err_t), alpha_floor, 0.5))
 
             history.extend(test_res[t_idx].tolist())
-            if len(history) > max_entries:
-                history = history[-max_entries:]
 
         cal_raw = (
             np.asarray(scaler.inverse_transform(cal_space), dtype=np.float64)

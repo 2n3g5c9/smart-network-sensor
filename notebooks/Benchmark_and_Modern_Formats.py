@@ -21,9 +21,9 @@
 #
 # | At a glance | Outcome |
 # | :--- | :--- |
-# | **Forecaster & ACI-CQR** | Beats LSTM by **+4.4%** (SotM34), **+15.4%** (Threatglass), **+69.3%** (USMA CDX) RMSE; blackout masking + ACI-CQR holds `q99` at **98.97-99.88%** |
+# | **Forecaster & ACI-CQR** | Beats LSTM by **+4.3%** (SotM34), **+15.4%** (Threatglass), **+66.8%** (USMA CDX) RMSE; blackout masking + ACI-CQR holds `q99` at **98.97-99.88%** |
 # | **Zero tail extrapolation** | Cross-channel pooled conformal calibration cuts ad-hoc parametric tail flags from **100% → 0** while adding dependence-free direct e-values & CUSUM |
-# | **Bypass-free RBA** | Directed variety, peer fan-in/out & periodicity achieve P1 AUROC of **0.9769** (SotM34), **0.8414** (Threatglass), and **0.8709** (USMA CDX) |
+# | **Bypass-free RBA** | Directed variety, peer fan-in/out & periodicity achieve P1 AUROC of **0.9772** (SotM34), **0.8414** (Threatglass), and **0.8713** (USMA CDX) |
 # | **GraphWeaver black-hole guard** | Causal DNS/UPnP hub exclusion + joint Time-Cosine cuts Threatglass max episode hosts from **174 → 79** & tags **MITRE ATT&CK** stages |
 #
 # **Sections:** `1. Forecasting Benchmark` · `2. Detection & Correlation Ablation` · `3. Modern NIDS Formats` · `4. Key Takeaways`
@@ -162,7 +162,7 @@ correlation.summarize_episodes(combined_modern, modern_episodes, test_start=base
 
 # %% [markdown]
 # ## 4. Key findings & takeaways
-# - **Outage-aware forecasting & online ACI-CQR:** Causal blackout masking (`>=24h` silent runs) yields `5.553` test RMSE on SotM34 (`+21.4%` vs. persistence) with `98.95%` raw `q99` coverage, while online Adaptive Conformalized Quantile Regression (Gibbs & Candès, JMLR 2024) maintains `98.97-99.88%` empirical coverage across all three captures.
-# - **Extrapolation-free conformal & sequential e-values:** Per-SID conformal calibration suffers resolution collapse on short buffers, forcing 100% of BH rejections onto uncalibrated exponential tail extrapolation (`15/15` on SotM34, `7/7` on Threatglass, `1/1` on USMA CDX). Cross-channel pooled calibration achieves **0 extrapolated flags** across all captures while adding dependence-free direct conformal e-values and anytime-valid Conformal CUSUM e-detectors (Vovk et al., 2024).
-# - **Bypass-free RBA & GraphWeaver black-hole guards:** Incorporating clockwork periodicity damping (Uetz et al., CATS 2026), multicast/broadcast damping (Yang et al., USENIX Security 2024), and directed peer fan-in/fan-out yields **0.84-0.98 bypass-free P1 AUROC**. Causal infrastructure-hub exclusion (`4.2.2.3`, `8.8.8.8`, `239.255.255.250`) and span-capped joint Time-Cosine correlation cut Threatglass max episode fan-out from `174` down to `79` hosts while reconstructing multi-stage **MITRE ATT&CK** campaigns at **98.65-99.59%** compression and **100.0%** P1 recall.
+# - **Outage-aware forecasting & online ACI-CQR:** Causal blackout masking (`>=24h` silent runs plus lookback-contaminated recovery windows) yields `5.556` test RMSE on SotM34 (`+21.3%` vs. persistence) with `98.75%` raw `q99` coverage, while online Adaptive Conformalized Quantile Regression (Gibbs & Candès, JMLR 2024) maintains `98.97-99.88%` empirical coverage across all three captures.
+# - **Extrapolation-free conformal & sequential e-values:** Per-SID conformal calibration suffers resolution collapse on short buffers, forcing 100% of BH rejections onto uncalibrated exponential tail extrapolation (`12/12` on SotM34, `7/7` on Threatglass, `1/1` on USMA CDX). Cross-channel pooled calibration achieves **0 extrapolated flags** across all captures while adding dependence-free direct conformal e-values and anytime-valid Conformal CUSUM e-detectors (Vovk et al., 2024).
+# - **Bypass-free RBA & GraphWeaver black-hole guards:** Incorporating clockwork periodicity damping (Uetz et al., CATS 2026), multicast/broadcast damping (Yang et al., USENIX Security 2024), composite `GID:SID` signature keys, and directed peer fan-in/fan-out yields **0.84-0.98 bypass-free P1 AUROC**. Causal infrastructure-hub exclusion (`4.2.2.3`, `8.8.8.8`, `239.255.255.250`) and span-capped joint Time-Cosine correlation cut Threatglass max episode fan-out from `174` down to `79` hosts while reconstructing multi-stage **MITRE ATT&CK** campaigns at **98.65-99.58%** compression and **100.0%** P1 recall.
 # - **Multi-sensor ingestion:** Suricata EVE and Snort 3 `alert_json` normalize directly into `ALERT_COLUMNS`, feeding the identical directed RBA, GraphWeaver correlation, and MITRE kill-chain pipeline.

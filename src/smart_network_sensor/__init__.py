@@ -1,108 +1,226 @@
 """Smart Network Sensor: NIDS count forecasting, conformal calibration, and episode correlation."""
 
-from smart_network_sensor.anomalies import (
-    META_ALERT_COLUMNS,
-    AlertSummary,
-    AnomalyWindow,
-    aggregate_meta_alerts,
-    detect_anomalies,
-    summarize_meta_alerts,
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, Final
+
+if TYPE_CHECKING:
+    from smart_network_sensor.anomalies import (
+        META_ALERT_COLUMNS,
+        AlertSummary,
+        AnomalyWindow,
+        aggregate_meta_alerts,
+        detect_anomalies,
+        summarize_meta_alerts,
+    )
+    from smart_network_sensor.benchmarks import (
+        CAPTURE_PRESETS,
+        DEFAULT_CAPTURES,
+        DEFAULT_LSTM_CONFIG,
+        CaptureBenchmarkRun,
+        CaptureSpec,
+        capture_presets_table,
+        evaluate_correlation_ablation,
+        fit_capture_runs,
+        summarize_capture_config,
+        summarize_forecast_benchmark,
+    )
+    from smart_network_sensor.conformal import (
+        CalibrationMode,
+        ConformalConfig,
+        ConformalResult,
+        FDRControl,
+        PValueCombination,
+        detect_conformal_anomalies,
+    )
+    from smart_network_sensor.correlation import (
+        EPISODE_COLUMNS,
+        TACTIC_STAGE,
+        EpisodeSummary,
+        RiskWeights,
+        correlate_episodes,
+        detect_infrastructure_hubs,
+        is_special_infrastructure_ip,
+        map_alert_to_tactic,
+        score_alert_risk,
+        summarize_episodes,
+    )
+    from smart_network_sensor.model import (
+        LSTMForecaster,
+        QuantileForecast,
+        QuantileForecaster,
+        QuantileTrainingConfig,
+        TrainingConfig,
+        TrainingResult,
+        calibrate_quantile_aci,
+        compute_rmse,
+        predict_forecaster,
+        predict_quantile_forecaster,
+        train_forecaster,
+        train_quantile_forecaster,
+    )
+    from smart_network_sensor.parsers import (
+        ALERT_COLUMNS,
+        parse_snort3_json,
+        parse_sotm34,
+        parse_suricata_eve,
+        parse_threatglass,
+        parse_usma_cdx,
+        resolve_data_path,
+    )
+    from smart_network_sensor.plotting import (
+        ThemeName,
+        apply_plot_style,
+        plot_anomalies,
+        plot_conformal_pvalues,
+        plot_episodes_overview,
+        plot_forecast_benchmark,
+        plot_quantile_fan,
+        plot_sid_timeseries,
+        plot_theme,
+        plot_training_history,
+    )
+    from smart_network_sensor.reporting import (
+        PRIORITY_BADGE_STYLES,
+        HtmlTable,
+        QuantileSplitEvaluation,
+        TableAlign,
+        build_sid_labels,
+        evaluate_quantile_split,
+        format_episodes_table,
+        format_priority_badge,
+        priority_badge_styles,
+        render_table,
+        summarize_capture,
+        summarize_conformal,
+        summarize_escalation,
+        summarize_risk_quality,
+        summarize_split,
+        top_sids_table,
+    )
+    from smart_network_sensor.timeseries import (
+        ArcsinhScaler,
+        Frequency,
+        SupervisedSplit,
+        aggregate_by_sid,
+        detect_outage_mask,
+        prepare_forecast_split,
+        scale_series,
+        select_top_sids,
+        series_to_supervised,
+    )
+
+_LAZY_SUBMODULES: Final[frozenset[str]] = frozenset(
+    {
+        "anomalies",
+        "benchmarks",
+        "cli",
+        "conformal",
+        "correlation",
+        "model",
+        "parsers",
+        "plotting",
+        "reporting",
+        "timeseries",
+    }
 )
-from smart_network_sensor.benchmarks import (
-    CAPTURE_PRESETS,
-    DEFAULT_CAPTURES,
-    DEFAULT_LSTM_CONFIG,
-    CaptureBenchmarkRun,
-    CaptureSpec,
-    capture_presets_table,
-    evaluate_correlation_ablation,
-    fit_capture_runs,
-    summarize_capture_config,
-    summarize_forecast_benchmark,
-)
-from smart_network_sensor.conformal import (
-    CalibrationMode,
-    ConformalConfig,
-    ConformalResult,
-    FDRControl,
-    PValueCombination,
-    detect_conformal_anomalies,
-)
-from smart_network_sensor.correlation import (
-    EPISODE_COLUMNS,
-    TACTIC_STAGE,
-    EpisodeSummary,
-    RiskWeights,
-    correlate_episodes,
-    detect_infrastructure_hubs,
-    is_special_infrastructure_ip,
-    map_alert_to_tactic,
-    score_alert_risk,
-    summarize_episodes,
-)
-from smart_network_sensor.model import (
-    LSTMForecaster,
-    QuantileForecast,
-    QuantileForecaster,
-    QuantileTrainingConfig,
-    TrainingConfig,
-    TrainingResult,
-    calibrate_quantile_aci,
-    compute_rmse,
-    predict_forecaster,
-    predict_quantile_forecaster,
-    train_forecaster,
-    train_quantile_forecaster,
-)
-from smart_network_sensor.parsers import (
-    ALERT_COLUMNS,
-    parse_snort3_json,
-    parse_sotm34,
-    parse_suricata_eve,
-    parse_threatglass,
-    parse_usma_cdx,
-    resolve_data_path,
-)
-from smart_network_sensor.plotting import (
-    ThemeName,
-    apply_plot_style,
-    plot_anomalies,
-    plot_conformal_pvalues,
-    plot_episodes_overview,
-    plot_forecast_benchmark,
-    plot_quantile_fan,
-    plot_sid_timeseries,
-    plot_theme,
-    plot_training_history,
-)
-from smart_network_sensor.reporting import (
-    PRIORITY_BADGE_STYLES,
-    HtmlTable,
-    QuantileSplitEvaluation,
-    TableAlign,
-    build_sid_labels,
-    evaluate_quantile_split,
-    format_episodes_table,
-    format_priority_badge,
-    render_table,
-    summarize_capture,
-    summarize_conformal,
-    summarize_escalation,
-    summarize_risk_quality,
-    summarize_split,
-    top_sids_table,
-)
-from smart_network_sensor.timeseries import (
-    ArcsinhScaler,
-    Frequency,
-    SupervisedSplit,
-    aggregate_by_sid,
-    detect_outage_mask,
-    prepare_forecast_split,
-    scale_series,
-    select_top_sids,
-    series_to_supervised,
-)
+
+_LAZY_EXPORTS: Final[dict[str, str]] = {
+    # anomalies
+    "META_ALERT_COLUMNS": "anomalies",
+    "AlertSummary": "anomalies",
+    "AnomalyWindow": "anomalies",
+    "aggregate_meta_alerts": "anomalies",
+    "detect_anomalies": "anomalies",
+    "summarize_meta_alerts": "anomalies",
+    # benchmarks
+    "CAPTURE_PRESETS": "benchmarks",
+    "DEFAULT_CAPTURES": "benchmarks",
+    "DEFAULT_LSTM_CONFIG": "benchmarks",
+    "CaptureBenchmarkRun": "benchmarks",
+    "CaptureSpec": "benchmarks",
+    "capture_presets_table": "benchmarks",
+    "evaluate_correlation_ablation": "benchmarks",
+    "fit_capture_runs": "benchmarks",
+    "summarize_capture_config": "benchmarks",
+    "summarize_forecast_benchmark": "benchmarks",
+    # conformal
+    "CalibrationMode": "conformal",
+    "ConformalConfig": "conformal",
+    "ConformalResult": "conformal",
+    "FDRControl": "conformal",
+    "PValueCombination": "conformal",
+    "detect_conformal_anomalies": "conformal",
+    # correlation
+    "EPISODE_COLUMNS": "correlation",
+    "TACTIC_STAGE": "correlation",
+    "EpisodeSummary": "correlation",
+    "RiskWeights": "correlation",
+    "correlate_episodes": "correlation",
+    "detect_infrastructure_hubs": "correlation",
+    "is_special_infrastructure_ip": "correlation",
+    "map_alert_to_tactic": "correlation",
+    "score_alert_risk": "correlation",
+    "summarize_episodes": "correlation",
+    # model
+    "LSTMForecaster": "model",
+    "QuantileForecast": "model",
+    "QuantileForecaster": "model",
+    "QuantileTrainingConfig": "model",
+    "TrainingConfig": "model",
+    "TrainingResult": "model",
+    "calibrate_quantile_aci": "model",
+    "compute_rmse": "model",
+    "predict_forecaster": "model",
+    "predict_quantile_forecaster": "model",
+    "train_forecaster": "model",
+    "train_quantile_forecaster": "model",
+    # parsers
+    "ALERT_COLUMNS": "parsers",
+    "parse_snort3_json": "parsers",
+    "parse_sotm34": "parsers",
+    "parse_suricata_eve": "parsers",
+    "parse_threatglass": "parsers",
+    "parse_usma_cdx": "parsers",
+    "resolve_data_path": "parsers",
+    # plotting
+    "ThemeName": "plotting",
+    "apply_plot_style": "plotting",
+    "plot_anomalies": "plotting",
+    "plot_conformal_pvalues": "plotting",
+    "plot_episodes_overview": "plotting",
+    "plot_forecast_benchmark": "plotting",
+    "plot_quantile_fan": "plotting",
+    "plot_sid_timeseries": "plotting",
+    "plot_theme": "plotting",
+    "plot_training_history": "plotting",
+    # reporting
+    "PRIORITY_BADGE_STYLES": "reporting",
+    "HtmlTable": "reporting",
+    "QuantileSplitEvaluation": "reporting",
+    "TableAlign": "reporting",
+    "build_sid_labels": "reporting",
+    "evaluate_quantile_split": "reporting",
+    "format_episodes_table": "reporting",
+    "format_priority_badge": "reporting",
+    "priority_badge_styles": "reporting",
+    "render_table": "reporting",
+    "summarize_capture": "reporting",
+    "summarize_conformal": "reporting",
+    "summarize_escalation": "reporting",
+    "summarize_risk_quality": "reporting",
+    "summarize_split": "reporting",
+    "top_sids_table": "reporting",
+    # timeseries
+    "ArcsinhScaler": "timeseries",
+    "Frequency": "timeseries",
+    "SupervisedSplit": "timeseries",
+    "aggregate_by_sid": "timeseries",
+    "detect_outage_mask": "timeseries",
+    "prepare_forecast_split": "timeseries",
+    "scale_series": "timeseries",
+    "select_top_sids": "timeseries",
+    "series_to_supervised": "timeseries",
+}
 
 __all__ = [
     "ALERT_COLUMNS",
@@ -172,6 +290,7 @@ __all__ = [
     "predict_forecaster",
     "predict_quantile_forecaster",
     "prepare_forecast_split",
+    "priority_badge_styles",
     "render_table",
     "resolve_data_path",
     "scale_series",
@@ -191,3 +310,21 @@ __all__ = [
     "train_forecaster",
     "train_quantile_forecaster",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        module = import_module(f"smart_network_sensor.{_LAZY_EXPORTS[name]}")
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+    if name in _LAZY_SUBMODULES:
+        module = import_module(f"smart_network_sensor.{name}")
+        globals()[name] = module
+        return module
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | set(_LAZY_SUBMODULES))
