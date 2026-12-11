@@ -22,11 +22,6 @@ upgrade:
 lab:
     JUPYTER_CONFIG_PATH=.jupyter uv run --locked jupyter lab
 
-# Launch Jupyter Notebook (with repo Jupyter config)
-[group('notebooks')]
-notebook:
-    JUPYTER_CONFIG_PATH=.jupyter uv run --locked jupyter notebook
-
 # Sync paired .ipynb and Jupytext .py files and format code cells
 [group('notebooks')]
 sync:

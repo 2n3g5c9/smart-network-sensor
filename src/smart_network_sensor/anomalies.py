@@ -54,36 +54,6 @@ class AlertSummary:
     most_aggressive_machines: list[str]
     most_targeted_machines: list[str]
 
-    def to_frame(self) -> pl.DataFrame:
-        """Convert meta-alert summary metrics into a two-column Polars DataFrame."""
-        rows = [
-            ("Test-horizon raw alerts", f"{self.raw_test_alerts:,}"),
-            ("Meta-alerts", f"{self.meta_alert_count:,}"),
-            ("Compression ratio", f"{self.compression_ratio:.2f}%"),
-            ("Spotted machines", f"{self.spotted_machines:,}"),
-            ("Spotted ports", f"{self.spotted_ports:,}"),
-            (
-                "Most aggressive machines",
-                ", ".join(self.most_aggressive_machines) or "-",
-            ),
-            (
-                "Most targeted machines",
-                ", ".join(self.most_targeted_machines) or "-",
-            ),
-        ]
-        return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
-
-    def _repr_html_(self) -> str:
-        from smart_network_sensor.reporting import render_table
-
-        return render_table(
-            self.to_frame(),
-            title="Meta-Alert Summary",
-            subtitle="Test-horizon alert compression and top involved hosts",
-            key_column="Metric",
-            wrap_columns={"Value"},
-        ).to_html()
-
 
 def _validate_forecast_frames(actual: pl.DataFrame, predicted: pl.DataFrame) -> None:
     actual_dates = validate_datetime_column(actual, "actual", strict_monotonic=True)

@@ -69,7 +69,7 @@ Open any notebook under `notebooks/`:
 
 ## 🔧 Development
 
-Shared parsing (Snort 2, Suricata EVE JSON, Snort 3 `alert_json`), regular-grid time-series framing (`ArcsinhScaler`), PyTorch quantile and LSTM forecasters, conformal anomaly detection, multi-scale risk scoring, Time-Cosine episode correlation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
+Shared parsing (Snort 2, Suricata EVE JSON, Snort 3 `alert_json`), regular-grid time-series framing (`ArcsinhScaler` and causal outage masking), PyTorch Huber-quantile (with ACI-CQR) and LSTM forecasters, pooled conformal anomaly detection (e-values & CUSUM), directed Risk-Based Alerting, GraphWeaver MITRE episode correlation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
 
 Notebooks are paired with `py:percent` scripts via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` ↔ `notebooks/*.ipynb`) so PR diffs stay readable while rendered outputs remain on GitHub. Edit either file and sync pairs with `just sync`.
 

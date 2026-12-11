@@ -257,8 +257,6 @@ class QuantileSplitEvaluation:
     test_forecast: QuantileForecast
     baselines: pl.DataFrame
     quantile_calibration: pl.DataFrame
-    test_rmse: float
-    test_mae: float
     calibrated_forecast: QuantileForecast | None = None
 
 
@@ -589,8 +587,6 @@ def evaluate_quantile_split(
         test_forecast=q_test,
         baselines=baselines,
         quantile_calibration=quantile_calibration,
-        test_rmse=compute_rmse(y_true, q_test.median),
-        test_mae=float(np.mean(np.abs(y_true - q_test.median))),
         calibrated_forecast=calibrated_forecast,
     )
 

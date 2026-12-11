@@ -308,7 +308,6 @@ def test_capture_presets_and_benchmark_helpers(tmp_path: Path) -> None:
     synth_path.write_text("placeholder", encoding="utf-8")
 
     tiny_spec = CaptureSpec(
-        key="tiny",
         name="Tiny",
         parser=lambda _p: synth_alerts,
         data_rel=str(synth_path),

@@ -748,7 +748,6 @@ def plot_quantile_fan(
     sids: Sequence[str] | None = None,
     top_k: int = 4,
     sid_labels: Mapping[str, str] | None = None,
-    anomalies: Mapping[str, Sequence[AnomalyWindow]] | None = None,
     ylabel: str | None = None,
     figsize: tuple[float, float] = (12.0, 6.8),
 ) -> Figure:
@@ -846,17 +845,6 @@ def plot_quantile_fan(
                     linewidths=0.75,
                     zorder=5,
                 )
-
-            if anomalies and sid in anomalies:
-                for win in anomalies[sid]:
-                    ax.axvspan(
-                        float(mdates.date2num(win.start)),
-                        float(mdates.date2num(win.end)),
-                        color=THEME_COLORS["danger"],
-                        alpha=0.11,
-                        linewidth=0,
-                        zorder=0,
-                    )
 
             panel_title = sid_labels.get(sid, f"SID {sid}") if sid_labels else f"SID {sid}"
             ax.set_title(

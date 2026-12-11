@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "smart-network-sensor"
 version = "0.3.0"
-description = "Huber-quantile forecasting, regime-aware conformal anomaly detection, and Time-Cosine episode correlation for Snort and Suricata NIDS captures."
+description = "Outage-masked Huber-quantile forecasting with ACI-CQR, pooled conformal e-values/CUSUM, directed RBA, and GraphWeaver MITRE episode correlation for Snort and Suricata NIDS captures."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -22,8 +22,6 @@ dependencies = [
 notebooks = [
     "catppuccin-jupyterlab>=0.2.5",
     "ipykernel>=7.4",
-    "ipympl>=0.10",
-    "ipywidgets>=8.1",
     "jupyter-resource-usage>=1.3",
     "jupyter-ruff>=0.3.1",
     "jupyterlab>=4.6",
@@ -31,14 +29,13 @@ notebooks = [
     "jupyterlab-lsp>=5.3",
     "jupytext>=1.19",
     "nbconvert>=7.17",
-    "notebook>=7.6",
 ]
 dev = [
     { include-group = "notebooks" },
     "prek>=0.5",
     "pytest>=9.2",
     "ruff>=0.17",
-    "ty>=0.0.100",
+    "ty>=1.0",
 ]
 
 [tool.uv]
