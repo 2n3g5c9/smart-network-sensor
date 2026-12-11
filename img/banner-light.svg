@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 544 108" width="544" height="108" role="img" aria-labelledby="sns-light-title sns-light-desc">
+  <title id="sns-light-title">Smart(er) Network Sensor</title>
+  <desc id="sns-light-desc">Turning noisy NIDS alerts into correlated attack episodes</desc>
+
+  <!-- Architectural Sensor Reticle & Correlated Episode Mark (76x64) -->
+  <g transform="translate(44, 22)">
+    <!-- Open precision viewfinder corners -->
+    <path d="M 2 13 V 2 H 13" fill="none" stroke="#9E998E" stroke-width="1.35" stroke-linecap="square"/>
+    <path d="M 63 2 H 74 V 13" fill="none" stroke="#9E998E" stroke-width="1.35" stroke-linecap="square"/>
+    <path d="M 2 51 V 62 H 13" fill="none" stroke="#9E998E" stroke-width="1.35" stroke-linecap="square"/>
+    <path d="M 63 62 H 74 V 51" fill="none" stroke="#9E998E" stroke-width="1.35" stroke-linecap="square"/>
+
+    <!-- Conformal threshold datum hairline -->
+    <line x1="9" y1="20" x2="67" y2="20" stroke="#D6D2C8" stroke-width="1" stroke-dasharray="2.5 2.5"/>
+
+    <!-- Suppressed background alert lattice -->
+    <g>
+      <circle cx="14" cy="14" r="2.05" fill="#DDD9CF"/>
+      <circle cx="14" cy="26" r="2.05" fill="#DDD9CF"/>
+      <circle cx="14" cy="50" r="2.05" fill="#C4C0B5"/>
+      <circle cx="26" cy="14" r="2.05" fill="#DDD9CF"/>
+      <circle cx="26" cy="26" r="2.05" fill="#DDD9CF"/>
+      <circle cx="26" cy="50" r="2.05" fill="#C4C0B5"/>
+      <circle cx="38" cy="14" r="2.05" fill="#DDD9CF"/>
+      <circle cx="38" cy="38" r="2.05" fill="#C4C0B5"/>
+      <circle cx="38" cy="50" r="2.05" fill="#DDD9CF"/>
+      <circle cx="50" cy="26" r="2.05" fill="#DDD9CF"/>
+      <circle cx="50" cy="38" r="2.05" fill="#C4C0B5"/>
+      <circle cx="50" cy="50" r="2.05" fill="#DDD9CF"/>
+      <circle cx="62" cy="14" r="2.05" fill="#DDD9CF"/>
+      <circle cx="62" cy="26" r="2.05" fill="#DDD9CF"/>
+      <circle cx="62" cy="38" r="2.05" fill="#DDD9CF"/>
+      <circle cx="62" cy="50" r="2.05" fill="#C4C0B5"/>
+    </g>
+
+    <!-- Correlated episode trace: baseline consolidation -> escalation -> conformal breach -->
+    <polyline points="14,38 26,38 38,26" fill="none" stroke="#151513" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="38" y1="26" x2="50" y2="14" stroke="#D63E23" stroke-width="2" stroke-linecap="round"/>
+
+    <!-- Correlated episode nodes -->
+    <circle cx="14" cy="38" r="2.75" fill="#151513"/>
+    <circle cx="26" cy="38" r="3.1" fill="#151513"/>
+    <circle cx="38" cy="26" r="3.35" fill="#151513"/>
+    <!-- Priority-1 conformal breach anchor -->
+    <circle cx="50" cy="14" r="4.6" fill="#D63E23"/>
+  </g>
+
+  <!-- Editorial Wordmark & Subtitle -->
+  <g transform="translate(146, 0)">
+    <text x="0" y="52.5"
+          font-family="'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', 'Roboto', 'Noto Sans', 'Liberation Sans', 'Helvetica Neue', Arial, sans-serif"
+          font-size="31.5"
+          font-weight="600"
+          letter-spacing="-0.85"
+          fill="#151513">Smart<tspan font-weight="400" fill="#847F76">(er)</tspan> Network Sensor</text>
+    <text x="0.5" y="76.5"
+          font-family="'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', 'Roboto', 'Noto Sans', 'Liberation Sans', 'Helvetica Neue', Arial, sans-serif"
+          font-size="14.1"
+          font-weight="400"
+          letter-spacing="-0.04"
+          fill="#5C5851">Turning noisy NIDS alerts into correlated attack episodes</text>
+  </g>
+</svg>
