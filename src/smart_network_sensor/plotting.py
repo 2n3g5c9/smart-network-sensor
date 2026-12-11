@@ -75,6 +75,19 @@ _PRIORITY_COLORS: Final[dict[str, str]] = {
     "4": THEME_COLORS["neutral"],
 }
 
+_NOISY_RULE_PREFIXES: Final[tuple[str, ...]] = (
+    "BLEEDING-EDGE ",
+    "ET CURRENT_EVENTS ",
+    "ET TROJAN ",
+    "ET MALWARE ",
+    "ET EXPLOIT ",
+    "ET POLICY ",
+    "ET SCAN ",
+    "ET DNS ",
+    "(http_inspect) ",
+    "GPL ",
+)
+
 _HALO_BBOX: Final[dict[str, Any]] = {
     "boxstyle": "round,pad=0.14",
     "facecolor": THEME_COLORS["canvas"],
@@ -138,6 +151,25 @@ PLOT_RC: Final[dict[str, Any]] = {
     "legend.fontsize": 8.6,
     "legend.title_fontsize": 8.6,
 }
+
+
+def _shorten_rule_label(label: str, *, max_len: int) -> str:
+    """Shorten a rule or SID label, stripping vendor prefixes only when needed."""
+    if len(label) <= max_len:
+        return label
+
+    prefix = ""
+    body = label
+    if label.startswith("SID ") and ": " in label:
+        sid_part, body = label.split(": ", 1)
+        prefix = f"{sid_part}: "
+
+    for vendor_prefix in _NOISY_RULE_PREFIXES:
+        if body.startswith(vendor_prefix):
+            body = body.removeprefix(vendor_prefix)
+            break
+
+    return truncate_text(f"{prefix}{body}", max_len)
 
 
 def apply_plot_style() -> None:
@@ -828,7 +860,7 @@ def plot_quantile_fan(
 
             panel_title = sid_labels.get(sid, f"SID {sid}") if sid_labels else f"SID {sid}"
             ax.set_title(
-                truncate_text(panel_title, 46),
+                _shorten_rule_label(panel_title, max_len=46),
                 loc="left",
                 fontsize=9.5,
                 fontweight="bold",
@@ -836,23 +868,41 @@ def plot_quantile_fan(
                 pad=8,
             )
 
+            finite_act = y_act[np.isfinite(y_act)]
+            finite_top = q_top[np.isfinite(q_top)]
+            act_max = float(np.max(finite_act)) if finite_act.size > 0 else 0.0
+            top_max = float(np.max(finite_top)) if finite_top.size > 0 else 0.0
+            top_p90 = float(np.percentile(finite_top, 90)) if finite_top.size > 0 else 0.0
+            use_symlog = (top_max > max(act_max * 4.0, 20.0)) or (
+                act_max >= 50.0 and act_max > max(top_p90 * 6.0, 25.0)
+            )
+            if use_symlog:
+                ax.set_yscale("symlog", linthresh=1.0)
+            _format_count_axis(ax)
+
             if n_exceed > 0:
+                right_label = (
+                    f"{n_exceed} > q{q_top_lvl} (symlog)"
+                    if use_symlog
+                    else f"{n_exceed} > q{q_top_lvl}"
+                )
                 ax.set_title(
-                    f"{n_exceed} > q{q_top_lvl}",
+                    right_label,
                     loc="right",
                     fontsize=8.3,
                     fontweight="bold",
                     color=THEME_COLORS["danger"],
                     pad=8,
                 )
-
-            finite_act = y_act[np.isfinite(y_act)]
-            finite_top = q_top[np.isfinite(q_top)]
-            act_max = float(np.max(finite_act)) if finite_act.size > 0 else 0.0
-            top_max = float(np.max(finite_top)) if finite_top.size > 0 else 0.0
-            if top_max > max(act_max * 4.0, 20.0):
-                ax.set_yscale("symlog", linthresh=1.0)
-            _format_count_axis(ax)
+            elif use_symlog:
+                ax.set_title(
+                    "symlog",
+                    loc="right",
+                    fontsize=8.1,
+                    fontweight="normal",
+                    color=THEME_COLORS["muted"],
+                    pad=8,
+                )
 
             if ylabel is not None and panel_idx % ncols == 0:
                 ax.set_ylabel(ylabel)
@@ -1129,11 +1179,12 @@ def plot_conformal_pvalues(
                 log_lo = math.log10(y_bottom)
                 log_span = max(1e-9, math.log10(alpha_f) - log_lo)
 
+                prev_rel_x: float | None = None
                 for rank, idx in enumerate(chosen):
                     row_p = np.where(s_mat[idx] > 0.0, p_mat[idx], 1.0)
                     sid = sid_cols[int(np.argmin(row_p))]
                     desc = sid_labels.get(sid, f"SID {sid}") if sid_labels else f"SID {sid}"
-                    desc = truncate_text(desc, 36)
+                    desc = _shorten_rule_label(desc, max_len=38)
 
                     pt_x = float(mdates.date2num(dates_list[idx]))
                     pt_y = float(pvals[idx])
@@ -1143,14 +1194,17 @@ def plot_conformal_pvalues(
                     on_right = rel_x > 0.58
                     dx = -14 if on_right else 14
                     ha = "right" if on_right else "left"
-                    up_tiers = (16, 48, 22)
-                    down_tiers = (-22, -46, -26)
+                    up_tiers = (16, 54, 24)
+                    down_tiers = (-22, -52, -28)
                     if rel_y > 0.65:
                         dy = down_tiers[rank % len(down_tiers)]
                         va = "top"
                     else:
                         dy = up_tiers[rank % len(up_tiers)]
+                        if prev_rel_x is not None and abs(rel_x - prev_rel_x) < 0.25 and rank == 2:
+                            dy = 22
                         va = "bottom"
+                    prev_rel_x = rel_x
 
                     ax.scatter(
                         [dates_list[idx]],
@@ -1274,10 +1328,14 @@ def plot_episodes_overview(
     *,
     risk_threshold: float = 0.52,
     escalation_breakdown: pl.DataFrame | None = None,
+    test_window: tuple[datetime, datetime] | None = None,
     figsize: tuple[float, float] = (12.4, 4.9),
 ) -> Figure:
     """Plot correlated episode timeline vs. risk alongside optional escalation breakdown."""
     validated_figsize = _validate_figsize(figsize)
+    if test_window is not None and test_window[1] <= test_window[0]:
+        msg = f"test_window end must be after start, got {test_window!r}"
+        raise ValueError(msg)
     has_breakdown = escalation_breakdown is not None and not escalation_breakdown.is_empty()
 
     if has_breakdown:
@@ -1333,12 +1391,29 @@ def plot_episodes_overview(
             )
         else:
             n_eps = len(episodes)
-            point_alpha = 0.44 if n_eps > 300 else (0.66 if n_eps > 80 else 0.82)
-            edge_lw = 0.45 if n_eps > 300 else 0.8
-            size_base = 18.0 if n_eps > 300 else 28.0
-            size_scale = 24.0 if n_eps > 300 else 36.0
+            is_dense = n_eps > 300
+            point_alpha = 0.22 if is_dense else (0.66 if n_eps > 80 else 0.86)
+            edge_lw = 0.25 if is_dense else 0.85
+            size_base = 10.0 if is_dense else 28.0
+            size_scale = 12.0 if is_dense else 36.0
 
             prios = episodes["min_priority"].cast(pl.String).fill_null("4")
+            if n_eps <= 60 and "end_time" in episodes.columns:
+                for row in episodes.iter_rows(named=True):
+                    st = row["start_time"]
+                    et = row["end_time"]
+                    if isinstance(st, datetime) and isinstance(et, datetime) and et > st:
+                        p_key = str(row["min_priority"]) if row["min_priority"] is not None else "4"
+                        ax_ep.plot(
+                            [st, et],
+                            [float(row["max_risk"]), float(row["max_risk"])],
+                            color=_PRIORITY_COLORS.get(p_key, THEME_COLORS["neutral"]),
+                            lw=3.4,
+                            solid_capstyle="round",
+                            alpha=0.35,
+                            zorder=2,
+                        )
+
             for prio in ("4", "3", "2", "1"):
                 sub = episodes.filter(prios == prio)
                 if sub.is_empty():
@@ -1354,6 +1429,22 @@ def plot_episodes_overview(
                     edgecolors=THEME_COLORS["canvas"],
                     linewidths=edge_lw,
                     zorder=5 if prio == "1" else (4 if prio == "2" else 3),
+                )
+
+            if is_dense:
+                top_eps = episodes.head(10)
+                top_prios = top_eps["min_priority"].cast(pl.String).fill_null("4").to_list()
+                top_counts = top_eps["alert_count"].cast(pl.Float64).to_numpy()
+                top_colors = [_PRIORITY_COLORS.get(p, THEME_COLORS["danger"]) for p in top_prios]
+                ax_ep.scatter(
+                    top_eps["start_time"].to_list(),
+                    top_eps["max_risk"].to_numpy(),
+                    s=34.0 + 26.0 * np.log1p(top_counts),
+                    c=top_colors,
+                    alpha=0.92,
+                    edgecolors=THEME_COLORS["canvas"],
+                    linewidths=1.1,
+                    zorder=6,
                 )
 
             for prio in ("1", "2", "3", "4"):
@@ -1375,7 +1466,15 @@ def plot_episodes_overview(
 
             ax_ep.set_ylim(0.0, 1.24)
             ax_ep.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
-            if episodes["start_time"].drop_nulls().n_unique() >= 2:
+            if test_window is not None:
+                win_lo = float(mdates.date2num(test_window[0]))
+                win_hi = float(mdates.date2num(test_window[1]))
+                cur_lo, cur_hi = ax_ep.get_xlim()
+                lo, hi = min(cur_lo, win_lo), max(cur_hi, win_hi)
+                pad = max(1e-6, (hi - lo) * 0.03)
+                ax_ep.set_xlim(lo - pad, hi + pad)
+                _format_concise_dates(ax_ep, tz=_series_tzinfo(episodes["start_time"]))
+            elif episodes["start_time"].drop_nulls().n_unique() >= 2:
                 _format_concise_dates(ax_ep, tz=_series_tzinfo(episodes["start_time"]))
 
             ax_ep.text(
@@ -1397,7 +1496,7 @@ def plot_episodes_overview(
             headroom_ys = (1.16, 1.04)
             for idx, row in enumerate(episodes.head(2).iter_rows(named=True)):
                 descs = row.get("descriptions") or []
-                snippet = truncate_text(str(descs[0]) if descs else "Episode", 32)
+                snippet = _shorten_rule_label(str(descs[0]) if descs else "Episode", max_len=34)
                 cnt_val = int(row["alert_count"])
                 unit = "alert" if cnt_val == 1 else "alerts"
                 label = f"{snippet} ({cnt_val:,} {unit})"

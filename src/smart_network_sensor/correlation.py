@@ -1,6 +1,5 @@
 """Multi-scale Risk-Based Alerting (RBA) and Time-Cosine episode correlation."""
 
-import html
 import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -21,10 +20,7 @@ from smart_network_sensor._validation import (
     validate_non_negative_float,
     validate_positive_int,
 )
-from smart_network_sensor.anomalies import (
-    AnomalyWindow,
-    _summarize_hosts_and_ports,
-)
+from smart_network_sensor.anomalies import AnomalyWindow, _summarize_hosts_and_ports
 
 EPISODE_COLUMNS: Final[tuple[str, ...]] = (
     "start_time",
@@ -166,18 +162,15 @@ class EpisodeSummary:
         return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
 
     def _repr_html_(self) -> str:
-        frame = self.to_frame()
-        body = "".join(
-            f"<tr><th style='text-align:left;padding:4px 10px'>{html.escape(str(metric))}</th>"
-            f"<td style='text-align:left;padding:4px 10px'>{html.escape(str(value))}</td></tr>"
-            for metric, value in frame.iter_rows()
-        )
-        return (
-            "<table style='border-collapse:collapse'>"
-            "<thead><tr><th style='text-align:left;padding:4px 10px'>Metric</th>"
-            "<th style='text-align:left;padding:4px 10px'>Value</th></tr></thead>"
-            f"<tbody>{body}</tbody></table>"
-        )
+        from smart_network_sensor.reporting import render_table
+
+        return render_table(
+            self.to_frame(),
+            title="Episode Summary",
+            subtitle="Correlated episode compression, Priority-1 recall, and top involved hosts",
+            key_column="Metric",
+            wrap_columns={"Value"},
+        ).to_html()
 
 
 def _subnet24(ip: str) -> str:
@@ -352,7 +345,6 @@ def score_alert_risk(
         if sid:
             current_bucket_sids.add(sid)
 
-        # Update 1-minute triangle-weighted host accumulation across involved IPs
         while t_us - int(us_times[left_1m]) >= win_1m_us:
             old_t = int(us_times[left_1m])
             old_src = srcs[left_1m]
@@ -372,7 +364,6 @@ def score_alert_risk(
             host_1m_cnt[dst] += 1
             host_1m_tsum[dst] += t_us
 
-        # Update 1-hour triangle-weighted host rule variety across involved IPs
         while t_us - int(us_times[left_1h]) >= win_1h_us:
             old_src = srcs[left_1h]
             old_dst = dsts[left_1h]
@@ -404,30 +395,23 @@ def score_alert_risk(
                 d_map[sid] = d_map.get(sid, 0) + 1
                 host_sid_last_us[dst][sid] = t_us
 
-        # 1. Variety (1h triangle-weighted distinct SIDs on either involved host)
         v_eff = max(
             _triangle_variety(src, t_us) if src else 1.0,
             _triangle_variety(dst, t_us) if dst else 1.0,
         )
         s_var = 1.0 - 1.0 / (1.0 + 0.8 * max(0.0, v_eff - 1.0))
 
-        # 2. Accumulation (1m triangle-weighted burst mass on either involved host)
         a_eff = max(
             _triangle_acc(src, t_us) if src else 1.0,
             _triangle_acc(dst, t_us) if dst else 1.0,
         )
         s_acc = 1.0 - 1.0 / (1.0 + math.log1p(max(0.0, a_eff - 1.0)))
 
-        # 3. Rule severity level
         s_lvl = _PRIORITY_SCORES.get(prios[idx], 0.10)
+        s_rar = (
+            0.5 if prior_bucket_total == 0 else 1.0 - (sid_prior_buckets[sid] / prior_bucket_total)
+        )
 
-        # 4. Historical active-bucket rarity (immune to local burst multiplicity)
-        if prior_bucket_total == 0:
-            s_rar = 0.5
-        else:
-            s_rar = 1.0 - (sid_prior_buckets[sid] / prior_bucket_total)
-
-        # 5. Conformal forecast surprise (falls back to historical rarity for unmodeled rare SIDs)
         pval = pval_lookup.get((b_ts, sid)) if b_ts is not None else None
         s_conf = (1.0 - pval) if pval is not None else s_rar
 
@@ -590,7 +574,7 @@ def correlate_episodes(
     dsts_list: list[str] = esc_prep["_dst"].to_list()
     pdsts_list: list[str | None] = esc_prep["_pdst"].to_list()
 
-    # Step 1: Coalesce identical (IPsrc, IPdst, Pdst, SID) micro-bursts within delta_us
+    # Coalesce identical (IPsrc, IPdst, Pdst, SID) micro-bursts within delta_us
     atoms: list[_FlowAtom] = []
     last_atom_by_key: dict[tuple[str, str, str | None, str], int] = {}
 
@@ -612,7 +596,7 @@ def correlate_episodes(
             atoms.append(_FlowAtom(start_us=t_us, end_us=t_us, embedding=emb, row_indices=[idx]))
             last_atom_by_key[key] = len(atoms) - 1
 
-    # Step 2: AlertBERT Time-Cosine graph connected components over atoms
+    # Connected components over the Time-Cosine similarity graph
     n_atoms = len(atoms)
     parent = list(range(n_atoms))
 
@@ -637,11 +621,9 @@ def correlate_episodes(
             left_atom += 1
         for j in range(left_atom, i):
             aj = atoms[j]
-            time_gap_sec = max(0.0, (ai.start_us - aj.end_us) / 1_000_000.0)
-            if time_gap_sec >= delta_sec:
+            if ai.start_us - aj.end_us >= delta_us:
                 continue
-            cos_dist = _cosine_distance(ai.embedding, aj.embedding)
-            if theta_seconds * cos_dist < delta_sec:
+            if theta_seconds * _cosine_distance(ai.embedding, aj.embedding) < delta_sec:
                 _union(i, j)
 
     comp_rows: dict[int, list[int]] = defaultdict(list)

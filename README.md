@@ -1,5 +1,5 @@
 <div align="center">
-  <img width="512" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/banner.png" alt="smart-network-sensor">
+  <img width="512" src="./img/banner.png" alt="smart-network-sensor">
 </div>
 
 <p align="center">
@@ -24,10 +24,10 @@
 
 ## ✍️ Foreword
 
-NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. This repository analyzes 3 public captures (`SotM34`, `Threatglass`, and `USMA CDX`), compressing alerts by 98.7-99.9% while keeping 100% Priority-1 recall using train-only signature selection, Huber-quantile forecasting, BH-FDR conformal detection, alert risk scoring, and Time-Cosine episode correlation.
+NIDS sensors generate a huge number of alerts (mostly false positives) that are hard to make sense of. This repository analyzes three public captures (`SotM34`, `Threatglass`, and `USMA CDX`) using quantile count forecasting, conformal anomaly detection, alert risk scoring, and Time-Cosine episode correlation, compressing alerts by 98.7-99.9% with 100% Priority-1 recall.
 
 <div align="center">
-  <img width="650" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/example.png" alt="smart-network-sensor example">
+  <img width="650" src="./img/example.png" alt="smart-network-sensor example">
 </div>
 
 ## 🏁 Getting started
@@ -65,7 +65,7 @@ Open any notebook under `notebooks/`:
 
 ## 🔧 Development
 
-Shared parsing (Snort 2 syslog/fast/full, Suricata EVE JSON, and Snort 3 `alert_json`), time-series preparation (`ArcsinhScaler`), PyTorch quantile and LSTM forecasting, regime-aware conformal anomaly detection, multi-scale risk scoring, Time-Cosine episode correlation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
+Shared parsing (Snort 2, Suricata EVE JSON, Snort 3 `alert_json`), regular-grid time-series framing (`ArcsinhScaler`), PyTorch quantile and LSTM forecasters, conformal anomaly detection, multi-scale risk scoring, Time-Cosine episode correlation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
 
 Notebooks are paired with `py:percent` Python files via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` and `notebooks/*.ipynb`) so diffs stay readable while outputs still render on GitHub. Edit either side and sync pairs with `just sync`.
 
@@ -80,6 +80,7 @@ just setup       # Sync environment and install prek hooks
 just lab         # Launch JupyterLab with repo .jupyter/ config
 just sync        # Sync paired .py / .ipynb notebooks and format with Ruff
 just execute-all # Re-run all notebooks and re-sync pairs
+just report      # Export code-free HTML reports into build/reports/
 just check       # Run sync-check, ruff, ty, pytest -W error, and uv audit
 just hooks       # Run all prek hooks across tracked files
 ```

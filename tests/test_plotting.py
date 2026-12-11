@@ -612,6 +612,32 @@ def test_plot_quantile_fan_and_symlog_scaling() -> None:
     finally:
         plt.close(fig_fan)
 
+    # Bursty actual spike dwarfing q99 triggers symlog so bands stay visible
+    burst_dates = _date_range(datetime(2026, 1, 1), 20)
+    burst_df = pl.DataFrame({"Date": burst_dates, "999": [1.0] * 19 + [1500.0]})
+    bq50 = np.full((20, 1), 1.0, dtype=np.float64)
+    bq90 = np.full((20, 1), 3.0, dtype=np.float64)
+    bq99 = np.full((20, 1), 6.0, dtype=np.float64)
+    burst_q = QuantileForecast(
+        median=bq50,
+        quantiles=np.stack([bq50, bq90, bq99], axis=-1),
+        levels=(0.5, 0.9, 0.99),
+    )
+    fig_burst_fan = plot_quantile_fan(
+        burst_df,
+        burst_q,
+        top_k=1,
+        sid_labels={"999": "SID 999: BLEEDING-EDGE Potential MySQL bot scanning for SQL server"},
+    )
+    try:
+        fig_burst_fan.canvas.draw()
+        ax_bf = fig_burst_fan.axes[0]
+        assert ax_bf.get_yscale() == "symlog"
+        assert "symlog" in ax_bf.get_title(loc="right")
+        assert "MySQL" in ax_bf.get_title(loc="left")
+    finally:
+        plt.close(fig_burst_fan)
+
 
 def test_plot_anomalies_global_pvalues_and_conformal_annotations() -> None:
     dates = _date_range(datetime(2026, 1, 1), 12)
@@ -708,12 +734,37 @@ def test_plot_episodes_overview_sparse_dense_and_empty() -> None:
         episodes,
         risk_threshold=0.52,
         escalation_breakdown=esc_tbl,
+        test_window=(dates[6], dates[-1]),
     )
     try:
         fig_ep.canvas.draw()
         assert len(fig_ep.axes) == 2
+        x_lo, x_hi = fig_ep.axes[0].get_xlim()
+        assert x_lo <= float(mdates.date2num(dates[6]))
+        assert x_hi >= float(mdates.date2num(dates[-1]))
     finally:
         plt.close(fig_ep)
+
+    with pytest.raises(ValueError, match="test_window"):
+        plot_episodes_overview(episodes, test_window=(dates[8], dates[8]))
+
+    dense_eps = pl.DataFrame(
+        {
+            "start_time": [datetime(2026, 1, 1) + timedelta(minutes=i * 10) for i in range(320)],
+            "end_time": [datetime(2026, 1, 1) + timedelta(minutes=i * 10 + 5) for i in range(320)],
+            "alert_count": [5 + (i % 20) for i in range(320)],
+            "priority1_count": [1 for _ in range(320)],
+            "max_risk": [0.95 - (i * 0.001) for i in range(320)],
+            "min_priority": ["1" for _ in range(320)],
+            "descriptions": [["ET CURRENT_EVENTS RedKit/Sakura Exploit"] for _ in range(320)],
+        }
+    )
+    fig_ep_dense = plot_episodes_overview(dense_eps, risk_threshold=0.70)
+    try:
+        fig_ep_dense.canvas.draw()
+        assert len(fig_ep_dense.axes[0].collections) >= 2
+    finally:
+        plt.close(fig_ep_dense)
 
     fig_ep_empty = plot_episodes_overview(episodes.head(0), risk_threshold=0.52)
     try:

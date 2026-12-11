@@ -1,9 +1,11 @@
-"""Diagnostic tables, forecast benchmarks, and SOC reporting helpers for NIDS notebooks."""
+"""Summary tables, forecast metrics, and HTML formatting helpers for notebooks."""
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import html
+import math
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Final, Literal
 
 import numpy as np
 import polars as pl
@@ -24,7 +26,217 @@ from smart_network_sensor.model import (
     compute_rmse,
     predict_quantile_forecaster,
 )
+from smart_network_sensor.plotting import THEME_COLORS
 from smart_network_sensor.timeseries import ArcsinhScaler, SupervisedSplit
+
+type TableAlign = Literal["left", "right", "center"]
+
+_TABLE_FONT_STACK: Final[str] = (
+    "-apple-system,BlinkMacSystemFont,'SF Pro Text','Inter','Segoe UI',Helvetica,Arial,sans-serif"
+)
+
+PRIORITY_BADGE_STYLES: Final[dict[str, tuple[str, str]]] = {
+    "1": (THEME_COLORS["danger_soft"], THEME_COLORS["danger"]),
+    "2": (THEME_COLORS["amber_soft"], THEME_COLORS["amber"]),
+    "3": (THEME_COLORS["primary_soft"], THEME_COLORS["primary"]),
+    "4": (THEME_COLORS["track"], THEME_COLORS["slate"]),
+}
+
+
+def format_priority_badge(value: Any) -> str:
+    """Format a priority identifier as ``'P1'``..``'P4'``."""
+    text = str(value).strip()
+    if text in {"1", "2", "3", "4"}:
+        return f"P{text}"
+    return text or "-"
+
+
+def _format_cell_value(
+    value: Any,
+    dtype: pl.DataType,
+    formatter: str | Callable[[Any], str] | None,
+) -> tuple[str, bool]:
+    """Return ``(formatted_text, is_missing)`` for a single table cell."""
+    if value is None:
+        return ("-", True)
+    if isinstance(value, float) and not math.isfinite(value):
+        return ("-", True)
+    if formatter is not None:
+        if callable(formatter):
+            return (str(formatter(value)), False)
+        return (formatter.format(value), False)
+    if isinstance(value, bool):
+        return ("Yes" if value else "No", False)
+    if isinstance(value, datetime):
+        return (f"{value:%Y-%m-%d %H:%M:%S}", False)
+    if dtype.is_integer():
+        return (f"{int(value):,}", False)
+    if dtype.is_float():
+        return (f"{float(value):,.2f}", False)
+    return (str(value), False)
+
+
+@dataclass(frozen=True)
+class HtmlTable:
+    """Polars DataFrame wrapper that renders as an inline-styled HTML table in notebooks."""
+
+    frame: pl.DataFrame
+    title: str | None = None
+    subtitle: str | None = None
+    column_labels: Mapping[str, str] = field(default_factory=dict)
+    formats: Mapping[str, str | Callable[[Any], str]] = field(default_factory=dict)
+    align: Mapping[str, TableAlign] = field(default_factory=dict)
+    highlight_rows: tuple[int, ...] = ()
+    badge_columns: Mapping[str, Mapping[str, tuple[str, str]]] = field(default_factory=dict)
+    wrap_columns: frozenset[str] = frozenset()
+    key_column: str | None = None
+
+    def _column_alignment(self, col: str) -> TableAlign:
+        if col in self.align:
+            return self.align[col]
+        if col in self.badge_columns:
+            return "center"
+        if self.frame.schema[col].is_numeric():
+            return "right"
+        return "left"
+
+    def to_html(self) -> str:
+        """Render the table as inline-styled HTML compatible with JupyterLab and GitHub."""
+        header_parts: list[str] = []
+        if self.title:
+            header_parts.append(
+                f"<div style='font-size:14px;font-weight:700;color:{THEME_COLORS['ink']};"
+                f"line-height:1.3;margin-bottom:2px'>{html.escape(self.title)}</div>"
+            )
+        if self.subtitle:
+            header_parts.append(
+                f"<div style='font-size:12px;color:{THEME_COLORS['muted']};"
+                f"line-height:1.35;margin-bottom:8px'>{html.escape(self.subtitle)}</div>"
+            )
+
+        cols = self.frame.columns
+        alignments = {col: self._column_alignment(col) for col in cols}
+        thead_cells = [
+            f"<th align='{alignments[col]}' style='text-align:{alignments[col]};"
+            f"padding:7px 12px;font-size:11.5px;font-weight:600;color:{THEME_COLORS['slate']};"
+            f"white-space:nowrap'>{html.escape(self.column_labels.get(col, col))}</th>"
+            for col in cols
+        ]
+        thead_html = (
+            f"<thead><tr style='background:{THEME_COLORS['surface']};"
+            f"border-bottom:2px solid {THEME_COLORS['spine']}'>"
+            f"{''.join(thead_cells)}</tr></thead>"
+        )
+
+        highlight_set = set(self.highlight_rows)
+        body_rows: list[str] = []
+        if self.frame.is_empty():
+            colspan = max(1, len(cols))
+            body_rows.append(
+                f"<tr><td colspan='{colspan}' style='padding:10px 12px;"
+                f"color:{THEME_COLORS['muted']};font-style:italic'>No records to display.</td></tr>"
+            )
+        else:
+            for row_idx, row_vals in enumerate(self.frame.iter_rows()):
+                is_hl = row_idx in highlight_set
+                if is_hl:
+                    row_bg = THEME_COLORS["highlight"]
+                elif row_idx % 2 == 1:
+                    row_bg = THEME_COLORS["surface"]
+                else:
+                    row_bg = THEME_COLORS["canvas"]
+                row_weight = "600" if is_hl else "400"
+                row_cells: list[str] = []
+                for col, val in zip(cols, row_vals, strict=True):
+                    col_align = alignments[col]
+                    text, is_missing = _format_cell_value(
+                        val,
+                        self.frame.schema[col],
+                        self.formats.get(col),
+                    )
+                    is_key = self.key_column is not None and col == self.key_column
+                    is_wrap = col in self.wrap_columns
+                    ws_style = (
+                        "white-space:normal;min-width:220px;max-width:560px;word-break:break-word"
+                        if is_wrap
+                        else "white-space:nowrap"
+                    )
+                    text_color = (
+                        THEME_COLORS["muted"]
+                        if is_missing
+                        else (THEME_COLORS["slate"] if is_key else THEME_COLORS["ink"])
+                    )
+                    cell_weight = "600" if (is_key or is_hl) else row_weight
+
+                    raw_key = "" if val is None else str(val).strip()
+                    badge_map = self.badge_columns.get(col)
+                    if badge_map is not None and raw_key in badge_map:
+                        bg_color, fg_color = badge_map[raw_key]
+                        inner_html = (
+                            f"<span style='display:inline-block;padding:1px 8px;"
+                            f"border-radius:999px;font-size:11.5px;font-weight:600;"
+                            f"background:{bg_color};color:{fg_color}'>"
+                            f"{html.escape(text)}</span>"
+                        )
+                    else:
+                        inner_html = html.escape(text)
+
+                    tag = "th" if is_key else "td"
+                    row_cells.append(
+                        f"<{tag} align='{col_align}' style='text-align:{col_align};"
+                        f"padding:7px 12px;font-weight:{cell_weight};color:{text_color};"
+                        f"{ws_style}'>{inner_html}</{tag}>"
+                    )
+                grid_color = THEME_COLORS["grid"]
+                body_rows.append(
+                    f"<tr style='background:{row_bg};border-bottom:1px solid {grid_color}'>"
+                    f"{''.join(row_cells)}</tr>"
+                )
+
+        min_width = "100%" if len(cols) >= 7 else "480px"
+        return (
+            f"<div style='margin:8px 0 14px 0;font-family:{_TABLE_FONT_STACK};"
+            f"color:{THEME_COLORS['ink']};max-width:100%;overflow-x:auto'>"
+            f"{''.join(header_parts)}"
+            f"<table style='border-collapse:collapse;min-width:{min_width};"
+            f"font-size:12.5px;line-height:1.45;font-variant-numeric:tabular-nums'>"
+            f"{thead_html}<tbody>{''.join(body_rows)}</tbody></table></div>"
+        )
+
+    def _repr_html_(self) -> str:
+        return self.to_html()
+
+    def __repr__(self) -> str:
+        prefix = f"{self.title}\n" if self.title else ""
+        return f"{prefix}{self.frame!r}"
+
+
+def render_table(
+    frame: pl.DataFrame,
+    *,
+    title: str | None = None,
+    subtitle: str | None = None,
+    column_labels: Mapping[str, str] | None = None,
+    formats: Mapping[str, str | Callable[[Any], str]] | None = None,
+    align: Mapping[str, TableAlign] | None = None,
+    highlight_rows: Sequence[int] | None = None,
+    badge_columns: Mapping[str, Mapping[str, tuple[str, str]]] | None = None,
+    wrap_columns: Collection[str] | None = None,
+    key_column: str | None = None,
+) -> HtmlTable:
+    """Wrap a Polars DataFrame as an HTML table for notebook display."""
+    return HtmlTable(
+        frame=frame,
+        title=title,
+        subtitle=subtitle,
+        column_labels=dict(column_labels) if column_labels else {},
+        formats=dict(formats) if formats else {},
+        align=dict(align) if align else {},
+        highlight_rows=tuple(highlight_rows) if highlight_rows else (),
+        badge_columns={k: dict(v) for k, v in badge_columns.items()} if badge_columns else {},
+        wrap_columns=frozenset(wrap_columns) if wrap_columns else frozenset(),
+        key_column=key_column,
+    )
 
 
 @dataclass(frozen=True)
@@ -40,20 +252,6 @@ class QuantileSplitEvaluation:
     quantile_calibration: pl.DataFrame
     test_rmse: float
     test_mae: float
-
-
-def configure_notebook_display(
-    *,
-    max_cols: int = -1,
-    width: int = 140,
-    max_str_len: int = 72,
-    max_rows: int = 12,
-) -> None:
-    """Configure Polars table formatting so security columns stay visible in notebooks."""
-    pl.Config.set_tbl_cols(max_cols)
-    pl.Config.set_tbl_width_chars(width)
-    pl.Config.set_fmt_str_lengths(max_str_len)
-    pl.Config.set_tbl_rows(max_rows)
 
 
 def _format_duration(delta: timedelta) -> str:
@@ -129,7 +327,7 @@ def summarize_capture(
     grouped_df: pl.DataFrame,
     freq: Frequency,
 ) -> pl.DataFrame:
-    """Produce a domain-focused EDA profile table for a parsed NIDS capture."""
+    """Build a summary table for a parsed NIDS capture."""
     if alerts.is_empty():
         return pl.DataFrame([("Raw alerts", "0")], schema=["Metric", "Value"], orient="row")
 
@@ -145,7 +343,6 @@ def summarize_capture(
     n_alerts = len(alerts)
     n_sids = int(alerts["SID"].cast(pl.String).drop_nulls().n_unique())
 
-    # Grid completeness & longest consecutive outage/empty run
     sid_cols = [col for col in grouped_df.columns if col != "Date"]
     n_buckets = len(grouped_df)
     if n_buckets > 0 and sid_cols:
@@ -170,7 +367,6 @@ def summarize_capture(
         empty_pct = 0.0
         gap_text = "None"
 
-    # Priority distribution
     prio_parts: list[str] = []
     if "Priority" in alerts.columns:
         prio_counts = (
@@ -436,11 +632,11 @@ def summarize_conformal(
 
     flagged_sids = len(result.anomalies)
     total_windows = sum(len(ws) for ws in result.anomalies.values())
-    window_label = "window" if total_windows == 1 else "windows"
+    win_unit = "window" if total_windows == 1 else "windows"
     rows.append(
         (
             "Flagged SIDs / anomaly windows",
-            f"{flagged_sids} / {n_sids} ({total_windows} {window_label})",
+            f"{flagged_sids} / {n_sids} ({total_windows} {win_unit})",
         )
     )
 
@@ -492,10 +688,13 @@ def summarize_escalation(
     priority1_floor: float = 0.0,
 ) -> pl.DataFrame:
     """Break down test-horizon alert escalations by trigger source."""
+    empty_schema: dict[str, pl.DataType] = {
+        "Trigger": pl.String(),
+        "Alerts": pl.Int64(),
+        "Share of Test (%)": pl.Float64(),
+    }
     if alerts.is_empty():
-        return pl.DataFrame(
-            schema={"Trigger": pl.String(), "Alerts": pl.Int64(), "Share of Test (%)": pl.Float64()}
-        )
+        return pl.DataFrame(schema=empty_schema)
 
     work = alerts.with_columns(risk_scores.cast(pl.Float64).alias("_risk"))
     if test_start is not None:
@@ -503,9 +702,7 @@ def summarize_escalation(
     work = work.sort("Date", maintain_order=True)
     n_test = len(work)
     if n_test == 0:
-        return pl.DataFrame(
-            schema={"Trigger": pl.String(), "Alerts": pl.Int64(), "Share of Test (%)": pl.Float64()}
-        )
+        return pl.DataFrame(schema=empty_schema)
 
     by_risk, by_conformal, by_p1 = _compute_escalation_masks(
         work,
@@ -535,6 +732,88 @@ def summarize_escalation(
     )
 
 
+def summarize_split(
+    top_df: pl.DataFrame,
+    split: SupervisedSplit,
+    alerts: pl.DataFrame,
+    *,
+    lookback: int,
+) -> pl.DataFrame:
+    """Summarize chronological Train / Validation / Test spans, bucket counts, and alert shares."""
+    validate_positive_int(lookback, "lookback")
+    schema: dict[str, pl.DataType] = {
+        "Split": pl.String(),
+        "Date Span": pl.String(),
+        "Buckets": pl.Int64(),
+        "Supervised Windows": pl.Int64(),
+        "Raw Alerts": pl.Int64(),
+        "Alert Share (%)": pl.Float64(),
+    }
+    if top_df.is_empty() or split.test_index.is_empty():
+        return pl.DataFrame(schema=schema)
+
+    test_start = split.test_index[0]
+    val_start = split.val_index[0] if split.val_index is not None else test_start
+    total_alerts = float(len(alerts)) if not alerts.is_empty() else 0.0
+
+    def _span_str(dates: pl.Series) -> str:
+        if dates.is_empty():
+            return "-"
+        start_dt = dates[0]
+        end_dt = dates[-1]
+        if isinstance(start_dt, datetime) and isinstance(end_dt, datetime):
+            return f"{start_dt:%Y-%m-%d %H:%M} to {end_dt:%Y-%m-%d %H:%M}"
+        return f"{start_dt} to {end_dt}"
+
+    train_dates = top_df.filter(pl.col("Date") < val_start)["Date"]
+    train_alerts = alerts.filter(pl.col("Date") < val_start).height if not alerts.is_empty() else 0
+    rows: list[dict[str, Any]] = [
+        {
+            "Split": f"Train (+{lookback} warmup)",
+            "Date Span": _span_str(train_dates),
+            "Buckets": len(train_dates),
+            "Supervised Windows": int(split.train_y.shape[0]),
+            "Raw Alerts": train_alerts,
+            "Alert Share (%)": round(100.0 * train_alerts / total_alerts, 1)
+            if total_alerts > 0.0
+            else 0.0,
+        }
+    ]
+    if split.val_index is not None and split.val_y is not None:
+        val_alerts = (
+            alerts.filter((pl.col("Date") >= val_start) & (pl.col("Date") < test_start)).height
+            if not alerts.is_empty()
+            else 0
+        )
+        rows.append(
+            {
+                "Split": "Validation",
+                "Date Span": _span_str(split.val_index),
+                "Buckets": len(split.val_index),
+                "Supervised Windows": int(split.val_y.shape[0]),
+                "Raw Alerts": val_alerts,
+                "Alert Share (%)": round(100.0 * val_alerts / total_alerts, 1)
+                if total_alerts > 0.0
+                else 0.0,
+            }
+        )
+
+    test_alerts = alerts.filter(pl.col("Date") >= test_start).height if not alerts.is_empty() else 0
+    rows.append(
+        {
+            "Split": "Test",
+            "Date Span": _span_str(split.test_index),
+            "Buckets": len(split.test_index),
+            "Supervised Windows": int(split.test_y.shape[0]),
+            "Raw Alerts": test_alerts,
+            "Alert Share (%)": round(100.0 * test_alerts / total_alerts, 1)
+            if total_alerts > 0.0
+            else 0.0,
+        }
+    )
+    return pl.DataFrame(rows, schema=schema)
+
+
 def format_episodes_table(
     episodes: pl.DataFrame,
     *,
@@ -545,16 +824,16 @@ def format_episodes_table(
     validate_positive_int(top_n, "top_n")
     validate_positive_int(max_descriptions, "max_descriptions")
     schema: dict[str, pl.DataType] = {
-        "start_time": pl.String(),
-        "duration": pl.String(),
-        "alerts": pl.Int64(),
-        "p1_alerts": pl.Int64(),
-        "max_risk": pl.Float64(),
-        "min_prio": pl.String(),
-        "srcs": pl.Int64(),
-        "dsts": pl.Int64(),
-        "sids": pl.Int64(),
-        "top_descriptions": pl.String(),
+        "Start Time": pl.String(),
+        "Duration": pl.String(),
+        "Alerts": pl.Int64(),
+        "P1 Alerts": pl.Int64(),
+        "Max Risk": pl.Float64(),
+        "Min Priority": pl.String(),
+        "Sources": pl.Int64(),
+        "Targets": pl.Int64(),
+        "SIDs": pl.Int64(),
+        "Top Descriptions": pl.String(),
     }
     if episodes.is_empty():
         return pl.DataFrame(schema=schema)
@@ -575,16 +854,16 @@ def format_episodes_table(
             desc_text = f"{desc_text} (+{len(descs) - max_descriptions} more)"
         rows.append(
             {
-                "start_time": start_str,
-                "duration": dur_str,
-                "alerts": int(row["alert_count"]),
-                "p1_alerts": int(row["priority1_count"]),
-                "max_risk": round(float(row["max_risk"]), 3),
-                "min_prio": str(row["min_priority"]),
-                "srcs": len(row.get("IPsrc") or []),
-                "dsts": len(row.get("IPdst") or []),
-                "sids": len(set(row.get("sid_sequence") or [])),
-                "top_descriptions": desc_text or "-",
+                "Start Time": start_str,
+                "Duration": dur_str,
+                "Alerts": int(row["alert_count"]),
+                "P1 Alerts": int(row["priority1_count"]),
+                "Max Risk": round(float(row["max_risk"]), 3),
+                "Min Priority": str(row["min_priority"]),
+                "Sources": len(row.get("IPsrc") or []),
+                "Targets": len(row.get("IPdst") or []),
+                "SIDs": len(set(row.get("sid_sequence") or [])),
+                "Top Descriptions": desc_text or "-",
             }
         )
     return pl.DataFrame(rows, schema=schema)

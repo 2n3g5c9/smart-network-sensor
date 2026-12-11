@@ -1,6 +1,5 @@
 """Anomaly window detection and meta-alert aggregation for NIDS alerts."""
 
-import html
 import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -75,23 +74,20 @@ class AlertSummary:
         return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
 
     def _repr_html_(self) -> str:
-        frame = self.to_frame()
-        body = "".join(
-            f"<tr><th style='text-align:left;padding:4px 10px'>{html.escape(str(metric))}</th>"
-            f"<td style='text-align:left;padding:4px 10px'>{html.escape(str(value))}</td></tr>"
-            for metric, value in frame.iter_rows()
-        )
-        return (
-            "<table style='border-collapse:collapse'>"
-            "<thead><tr><th style='text-align:left;padding:4px 10px'>Metric</th>"
-            "<th style='text-align:left;padding:4px 10px'>Value</th></tr></thead>"
-            f"<tbody>{body}</tbody></table>"
-        )
+        from smart_network_sensor.reporting import render_table
+
+        return render_table(
+            self.to_frame(),
+            title="Meta-Alert Summary",
+            subtitle="Test-horizon alert compression and top involved hosts",
+            key_column="Metric",
+            wrap_columns={"Value"},
+        ).to_html()
 
 
 def _validate_forecast_frames(actual: pl.DataFrame, predicted: pl.DataFrame) -> None:
-    validate_datetime_column(actual, "actual", strict_monotonic=False)
-    validate_datetime_column(predicted, "predicted", strict_monotonic=False)
+    actual_dates = validate_datetime_column(actual, "actual", strict_monotonic=True)
+    pred_dates = validate_datetime_column(predicted, "predicted", strict_monotonic=False)
     if actual.shape != predicted.shape:
         msg = f"Shape mismatch between actual {actual.shape} and predicted {predicted.shape}"
         raise ValueError(msg)
@@ -100,10 +96,9 @@ def _validate_forecast_frames(actual: pl.DataFrame, predicted: pl.DataFrame) -> 
             f"Column mismatch between actual {actual.columns!r} and predicted {predicted.columns!r}"
         )
         raise ValueError(msg)
-    if not actual["Date"].equals(predicted["Date"]):
+    if not actual_dates.equals(pred_dates):
         msg = "Date mismatch between actual and predicted"
         raise ValueError(msg)
-    validate_datetime_column(actual, "actual")
 
 
 def detect_anomalies(
