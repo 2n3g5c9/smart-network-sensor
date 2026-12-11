@@ -21,10 +21,10 @@
 #
 # | At a glance | Outcome |
 # | :--- | :--- |
-# | **Forecaster gain vs. LSTM** | **+2.0%** (SotM34), **+15.4%** (Threatglass), **+69.3%** (USMA CDX) lower test RMSE on identical leak-free splits |
-# | **Forecaster gain vs. persistence** | **+19.5%** (SotM34), **+19.6%** (Threatglass), **+7.9%** (USMA CDX) lower test RMSE |
-# | **Priority-1 recall** | Jumps from **64.3-87.9%** (legacy 3-sigma meta-alerts) to **100.00%** across all three captures |
-# | **BH-FDR sharpness** | Cuts flagged SIDs by **27%-89%** vs. unadjusted `alpha = 0.02` while preserving 100% P1 recall |
+# | **Forecaster & ACI-CQR** | Beats LSTM by **+4.4%** (SotM34), **+15.4%** (Threatglass), **+69.3%** (USMA CDX) RMSE; blackout masking + ACI-CQR holds `q99` at **98.97-99.88%** |
+# | **Zero tail extrapolation** | Cross-channel pooled conformal calibration cuts ad-hoc parametric tail flags from **100% → 0** while adding dependence-free direct e-values & CUSUM |
+# | **Bypass-free RBA** | Directed variety, peer fan-in/out & periodicity achieve P1 AUROC of **0.9769** (SotM34), **0.8414** (Threatglass), and **0.8709** (USMA CDX) |
+# | **GraphWeaver black-hole guard** | Causal DNS/UPnP hub exclusion + joint Time-Cosine cuts Threatglass max episode hosts from **174 → 79** & tags **MITRE ATT&CK** stages |
 #
 # **Sections:** `1. Forecasting Benchmark` · `2. Detection & Correlation Ablation` · `3. Modern NIDS Formats` · `4. Key Takeaways`
 
@@ -64,8 +64,8 @@ runs = benchmarks.fit_capture_runs(SPECS, lstm_config=benchmarks.DEFAULT_LSTM_CO
 forecast_bench = benchmarks.summarize_forecast_benchmark(runs)
 reporting.render_table(
     forecast_bench,
-    title="Cross-Capture Forecasting Benchmark",
-    subtitle="Lower RMSE is better · Skill compares QuantileForecaster (q50) against LSTMForecaster",
+    title="Cross-Capture Forecasting & ACI-CQR Benchmark",
+    subtitle="Lower RMSE is better · Outage-masked QuantileForecaster + online ACI-CQR upper-tail calibration",
     formats={
         "Quantile RMSE": "{:.3f}",
         "LSTM RMSE": "{:.3f}",
@@ -73,6 +73,7 @@ reporting.render_table(
         "Train Median RMSE": "{:.3f}",
         "Skill vs. LSTM (%)": "{:+.1f}%",
         "q99 Coverage (%)": "{:.2f}%",
+        "ACI-CQR q99 (%)": "{:.2f}%",
     },
 )
 
@@ -84,8 +85,8 @@ plotting.plot_forecast_benchmark(forecast_bench)
 plt.show()
 
 # %% [markdown]
-# ## 2. Anomaly detection & correlation ablation
-# Compare legacy 3-sigma detection (`detect_anomalies` + `aggregate_meta_alerts`) against conformal calibration (unadjusted vs. BH-FDR) + Time-Cosine episode correlation on the exact same fitted forecast runs.
+# ## 2. Anomaly detection, RBA & GraphWeaver correlation ablation
+# Compare legacy 3-sigma detection (`detect_anomalies` + `aggregate_meta_alerts`) against per-SID conformal calibration (exposing ad-hoc exponential tail extrapolation and unguarded hub chaining) and the **exact pooled conformal (BH + direct e-values/CUSUM) + directed RBA + GraphWeaver** pipeline on the exact same fitted forecast runs.
 #
 # ### Pipeline ablation table
 
@@ -93,13 +94,15 @@ plt.show()
 correlation_bench = benchmarks.evaluate_correlation_ablation(runs)
 reporting.render_table(
     correlation_bench,
-    title="Detection & Correlation Ablation",
-    subtitle="Highlighted rows show the BH-FDR conformal + Time-Cosine configuration",
+    title="Detection, Exactness & GraphWeaver Correlation Ablation",
+    subtitle="Highlighted rows show exact pooled conformal (0 extrapolated flags) + GraphWeaver hub guards",
     highlight_rows=[2, 5, 8],
     formats={
+        "Risk AUROC": "{:.4f}",
         "Compression (%)": "{:.2f}%",
         "Priority-1 Recall (%)": "{:.2f}%",
     },
+    wrap_columns={"Pipeline"},
 )
 
 # %% [markdown]
@@ -129,8 +132,8 @@ reporting.render_table(
 )
 
 # %% [markdown]
-# ### Correlated multi-sensor episodes
-# Both simultaneous attacks share timestamps (`10:01-10:05`) yet stay separated into **2 distinct episodes** because their host graphs are disjoint, while the recon → RCE → SMB lateral pivot chains through the compromised internal pivot host `10.10.1.20`.
+# ### Correlated multi-sensor episodes (MITRE ATT&CK kill chain)
+# Both simultaneous attacks share timestamps (`10:02-10:05`) yet stay cleanly separated into **2 distinct multi-stage episodes** (`Execution → Lateral Movement` pivoting through `10.10.1.20`, and `Execution → Exfiltration / Impact` on `172.16.4.80`) because their host graphs are disjoint.
 
 # %%
 modern_risk = correlation.score_alert_risk(combined_modern, freq="h")
@@ -145,10 +148,10 @@ modern_episodes = correlation.correlate_episodes(
 reporting.render_table(
     reporting.format_episodes_table(modern_episodes, top_n=5, max_descriptions=3),
     title="Correlated Multi-Sensor Attack Episodes",
-    subtitle="Disjoint source/target graphs remain separated despite overlapping timestamps",
+    subtitle="Disjoint host graphs stay separated with automatic MITRE ATT&CK kill-chain progression",
     badge_columns={"Min Priority": reporting.PRIORITY_BADGE_STYLES},
     formats={"Max Risk": "{:.3f}", "Min Priority": reporting.format_priority_badge},
-    wrap_columns={"Top Descriptions"},
+    wrap_columns={"Kill Chain", "Top Descriptions"},
 )
 
 # %% [markdown]
@@ -159,7 +162,7 @@ correlation.summarize_episodes(combined_modern, modern_episodes, test_start=base
 
 # %% [markdown]
 # ## 4. Key findings & takeaways
-# - **Forecasting accuracy:** `QuantileForecaster` beats naive persistence, constant baselines, and `LSTMForecaster` across all three captures, with the largest gain on sparse, short-horizon exercise data (`USMA CDX`: `-69.3%` RMSE vs. LSTM) where `ArcsinhScaler` + RevIN local-mean anchoring prevents scale collapse.
-# - **Zero dropped Priority-1 alerts:** Legacy 3-sigma meta-alerts lose `12.1%` of Priority-1 alerts on `SotM34` and `35.7%` on `Threatglass` whenever exploits fire outside top-K volume spikes. Mandatory P1 retention guarantees **100.0% Priority-1 recall** while achieving **98.7%-99.94%** alert compression.
-# - **BH-FDR multiplicity control:** Across 50-100 concurrent SIDs, Benjamini-Hochberg sharply reduces noisy SID flags (from `57` → `6` on Threatglass and `33` → `24` on SotM34) without sacrificing incident recall.
-# - **Multi-sensor ingestion:** Suricata EVE and Snort 3 `alert_json` normalize directly into `ALERT_COLUMNS`, feeding the same risk scoring and Time-Cosine correlation pipeline.
+# - **Outage-aware forecasting & online ACI-CQR:** Causal blackout masking (`>=24h` silent runs) yields `5.553` test RMSE on SotM34 (`+21.4%` vs. persistence) with `98.95%` raw `q99` coverage, while online Adaptive Conformalized Quantile Regression (Gibbs & Candès, JMLR 2024) maintains `98.97-99.88%` empirical coverage across all three captures.
+# - **Extrapolation-free conformal & sequential e-values:** Per-SID conformal calibration suffers resolution collapse on short buffers, forcing 100% of BH rejections onto uncalibrated exponential tail extrapolation (`15/15` on SotM34, `7/7` on Threatglass, `1/1` on USMA CDX). Cross-channel pooled calibration achieves **0 extrapolated flags** across all captures while adding dependence-free direct conformal e-values and anytime-valid Conformal CUSUM e-detectors (Vovk et al., 2024).
+# - **Bypass-free RBA & GraphWeaver black-hole guards:** Incorporating clockwork periodicity damping (Uetz et al., CATS 2026), multicast/broadcast damping (Yang et al., USENIX Security 2024), and directed peer fan-in/fan-out yields **0.84-0.98 bypass-free P1 AUROC**. Causal infrastructure-hub exclusion (`4.2.2.3`, `8.8.8.8`, `239.255.255.250`) and span-capped joint Time-Cosine correlation cut Threatglass max episode fan-out from `174` down to `79` hosts while reconstructing multi-stage **MITRE ATT&CK** campaigns at **98.65-99.59%** compression and **100.0%** P1 recall.
+# - **Multi-sensor ingestion:** Suricata EVE and Snort 3 `alert_json` normalize directly into `ALERT_COLUMNS`, feeding the identical directed RBA, GraphWeaver correlation, and MITRE kill-chain pipeline.

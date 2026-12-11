@@ -23,9 +23,10 @@
 # | At a glance | Outcome |
 # | :--- | :--- |
 # | **Capture scope** | 47,848 raw alerts · 77 unique SIDs · 34d 11h hourly grid (226h sensor blackout) |
-# | **Forecasting skill** | `QuantileForecaster` cuts test RMSE by **19.5%** vs. persistence `y(t-1)` (`5.690` vs. `7.065`) |
-# | **SOC compression** | **19,774** test alerts → **260** episodes (**98.69%** reduction) with **100.00% Priority-1 recall** (3,532 / 3,532) |
-# | **Standout incidents** | WebDAV/HTTP exploit sweeps (`2005-03-24`), 2,229-alert MySQL bot scan (`2005-03-26`), CodeRed v2 / `cmd.exe` attacks |
+# | **Forecasting & ACI-CQR** | Outage-masked `QuantileForecaster` cuts test RMSE by **21.4%** vs. persistence (`5.553` vs. `7.065`); `q99` **98.95%** (`99.04%` ACI-CQR) |
+# | **Exact conformal + CUSUM** | **7 / 50** SIDs flagged with **0 extrapolated ranks** (100% finite-sample); sensor-wide e-value (`1/281`) & CUSUM (`3/281`, peak `M=103.67`) |
+# | **RBA & SOC compression** | Bypass-free **AUROC 0.9769** (behavioral-only **0.9407**); **19,774** alerts → **81** episodes (**99.59%** reduction, **17** multi-stage, **100%** P1 recall) |
+# | **Standout incidents** | Multi-stage WebDAV/HTTP exploit sweeps (`2005-03-24`), MySQL bot scan (`2005-03-26`), CodeRed v2 / `cmd.exe` attacks |
 #
 # **Pipeline:** `1. Profile` → `2. Causal Split` → `3. Quantile Forecast` → `4. Conformal Detection` → `5. Risk & Episodes` → `6. SOC Takeaways`
 
@@ -122,6 +123,8 @@ scaler, split = timeseries.prepare_forecast_split(
     lookback=SPEC.lookback,
     train_ratio=SPEC.train_ratio,
     val_ratio=SPEC.val_ratio,
+    mask_outages=SPEC.mask_outages,
+    min_outage_buckets=SPEC.min_outage_buckets,
 )
 split_dates = [
     *([("Val", split.val_index[0])] if split.val_index is not None else []),
@@ -130,7 +133,10 @@ split_dates = [
 reporting.render_table(
     reporting.summarize_split(top_snort_df, split, snort_df, lookback=SPEC.lookback),
     title=f"Chronological Split Summary ({len(top_sids)} Causal SIDs)",
-    subtitle=f"Lookback window = {SPEC.lookback}h · ArcsinhScaler fitted strictly on Train rows",
+    subtitle=(
+        f"Lookback = {SPEC.lookback}h · {split.outage_bucket_count} blackout train buckets masked · "
+        "ArcsinhScaler fitted on active Train rows"
+    ),
     key_column="Split",
     formats={"Alert Share (%)": "{:.1f}%"},
 )
@@ -152,9 +158,8 @@ plotting.plot_sid_timeseries(
 plt.show()
 
 # %% [markdown]
-# ## 3. Probabilistic quantile forecasting & baselines
-# Train the channel-independent Huber-quantile forecaster (`q50`, `q90`, `q99`) with RevIN local-mean anchoring.
-# Because 56% of SotM34's training windows sit inside the 9.5-day zero-count blackout while validation/test have zero blackout hours, validation loss plateaus early and early stopping restores the lowest-validation-loss checkpoint.
+# ## 3. Outage-aware quantile forecasting & ACI-CQR calibration
+# Train the channel-independent Huber-quantile forecaster (`q50`, `q90`, `q99`) with RevIN local-mean anchoring while masking the 226 causally detected blackout hours (`>=24h` all-zero sensor silence) out of both `ArcsinhScaler` fitting and training gradients, then recalibrate upper tails online via Adaptive Conformalized Quantile Regression (ACI-CQR; Gibbs & Candès, JMLR 2024).
 #
 # ### Training convergence
 
@@ -164,6 +169,7 @@ train_res = model.train_quantile_forecaster(
     split.train_y,
     val_x=split.val_x,
     val_y=split.val_y,
+    sample_weights=split.train_weights,
     config=SPEC.forecast_config,
 )
 plotting.plot_training_history(train_res, mark_best=True)
@@ -187,30 +193,32 @@ reporting.render_table(
 )
 
 # %% [markdown]
-# ### Tail coverage calibration
-# Sparse hourly counts are zero-inflated, so empirical `q50` coverage (`88.95%`) naturally sits well above `50%` when both actual and predicted medians are zero. Focus on `q90` and `q99` for upper-tail burst readiness.
+# ### Tail coverage calibration (overall, non-zero & ACI-CQR)
+# Zero-inflated hourly grids inflate overall `q50` coverage (`90.11%`), so inspecting **Non-Zero (%)** conditional coverage alongside **ACI-CQR (%)** verifies real burst readiness. Masking the 226-hour blackout achieves **`98.95%`** raw `q99` coverage (**`93.59%` non-zero**), and online ACI-CQR calibrates it to **`99.04%`**.
 
 # %%
 reporting.render_table(
     eval_res.quantile_calibration,
-    title="Empirical Quantile Coverage on Test Horizon",
-    subtitle="Raw q99 slightly under-covers heavy-tailed bursts; conformal calibration corrects this online",
+    title="Empirical & ACI-CQR Quantile Coverage on Test Horizon",
+    subtitle="Causal blackout masking closes the raw q99 gap (-0.05 pp); online ACI-CQR tracks 99.04%",
     formats={
         "Nominal (%)": "{:.1f}%",
         "Empirical (%)": "{:.2f}%",
+        "Non-Zero (%)": "{:.2f}%",
         "Gap (pp)": "{:+.2f}",
         "Pinball Loss": "{:.4f}",
+        "ACI-CQR (%)": "{:.2f}%",
     },
 )
 
 # %% [markdown]
 # ### Quantile fan diagnostics
-# Bursty signatures whose spikes dwarf `q99` automatically switch to a `symlog` vertical axis so both baseline prediction bands and extreme surges stay legible.
+# Bursty signatures whose spikes dwarf `q99` automatically switch to a `symlog` vertical axis so both ACI-CQR prediction bands and extreme surges stay legible.
 
 # %%
 plotting.plot_quantile_fan(
     eval_res.test_actual,
-    eval_res.test_forecast,
+    eval_res.calibrated_forecast or eval_res.test_forecast,
     top_k=4,
     sid_labels=sid_labels,
     ylabel=ylabel,
@@ -218,10 +226,10 @@ plotting.plot_quantile_fan(
 plt.show()
 
 # %% [markdown]
-# ## 4. Regime-aware conformal anomaly detection
-# Calibrate causal upper-tail conformal p-values on the validation horizon (`60` active daytime hours, `61` quiet nighttime hours) with anomaly-gated online updates and Benjamini-Hochberg (BH-FDR) multiplicity control across the 50 monitored SIDs.
+# ## 4. Exact pooled conformal detection, e-values & sequential CUSUM
+# Pool standardized upper-tail nonconformity scores across all 50 SIDs within each diurnal regime (`60` active daytime / `61` quiet nighttime calibration hours), expanding effective calibration size 50x (`m_eff > 2,200`) so BH-FDR operates on **100% exact finite-sample conformal ranks with zero ad-hoc exponential tail extrapolation**. Pair exact ranks with **direct conformal e-values** (Vovk et al., 2024) for dependence-free sensor-wide testing (`p_e = min(1, 1/E_bar)`) and an anytime-valid **Conformal CUSUM e-detector** for multi-hour attack waves.
 #
-# ### Calibration health & regime occupancy
+# ### Calibration health, exactness & sequential e-values
 
 # %%
 conformal_res = conformal.detect_conformal_anomalies(
@@ -240,8 +248,8 @@ reporting.render_table(
         cal_dates=split.val_index,
         alerts=snort_df,
     ),
-    title="Conformal Calibration & Detection Summary",
-    subtitle="Balanced daytime / nighttime calibration buffers with BH-FDR control",
+    title="Conformal Calibration, Exactness & Sequential CUSUM Summary",
+    subtitle="Cross-channel pooled diurnal buffers (0 extrapolated flags) with direct e-values & CUSUM",
     key_column="Metric",
     wrap_columns={"Value"},
 )
@@ -276,10 +284,10 @@ plotting.plot_conformal_pvalues(
 plt.show()
 
 # %% [markdown]
-# ## 5. Multi-scale risk scoring & episode correlation
-# Score all raw alerts (including rare Priority-1 rules outside the top-50 volume set via mandatory Priority-1 retention), audit which triggers drive escalation, and correlate escalated alerts into attack episodes via Time-Cosine graphs.
+# ## 5. Multi-scale directed RBA, bypass-free audit & MITRE episode correlation
+# Score all raw alerts with directed SID variety, directed peer fan-in/fan-out sweep breadth, clockwork periodicity damping (Uetz et al., CATS 2026), multicast/broadcast damping (Yang et al., USENIX Security 2024), and calibrated conformal surprisal. First audit prioritization **without** the Priority-1 safety bypass (`AUROC`, `AUPRC`, behavioral-only `AUROC`), then correlate escalated alerts via GraphWeaver hub-guarded joint Time-Cosine graphs enriched with MITRE ATT&CK kill-chain stages.
 #
-# ### Episode timeline & escalation triggers
+# ### Bypass-free RBA prioritization audit
 
 # %%
 test_start = split.test_index[0]
@@ -288,6 +296,25 @@ risk_scores = correlation.score_alert_risk(
     sid_p_values=conformal_res.sid_p_values,
     freq=frequency,
 )
+reporting.render_table(
+    reporting.summarize_risk_quality(
+        snort_df,
+        risk_scores=risk_scores,
+        sid_p_values=conformal_res.sid_p_values,
+        freq=frequency,
+        test_start=test_start,
+        risk_threshold=SPEC.risk_threshold,
+    ),
+    title="Bypass-Free Risk Prioritization Quality",
+    subtitle="Threshold-free AUROC/AUPRC and risk-only recall evaluated strictly without the P1 safety floor",
+    key_column="Metric",
+    wrap_columns={"Value"},
+)
+
+# %% [markdown]
+# ### Episode timeline & escalation triggers
+
+# %%
 escalation = reporting.summarize_escalation(
     snort_df,
     risk_scores=risk_scores,
@@ -313,16 +340,16 @@ plotting.plot_episodes_overview(
 plt.show()
 
 # %% [markdown]
-# ### Priority-ranked attack episodes
+# ### Priority-ranked attack episodes (MITRE ATT&CK kill chain)
 
 # %%
 reporting.render_table(
     reporting.format_episodes_table(episodes, top_n=10),
     title="Top 10 Correlated Attack Episodes",
-    subtitle="Ranked by peak alert risk",
+    subtitle="Ranked by peak alert risk with MITRE ATT&CK tactic progression and host fan-out",
     badge_columns={"Min Priority": reporting.PRIORITY_BADGE_STYLES},
     formats={"Max Risk": "{:.3f}", "Min Priority": reporting.format_priority_badge},
-    wrap_columns={"Top Descriptions"},
+    wrap_columns={"Kill Chain", "Top Descriptions"},
 )
 
 # %% [markdown]
@@ -334,6 +361,6 @@ summary
 
 # %% [markdown]
 # ## 6. Key findings & takeaways
-# - **Sensor outage awareness:** Over half of the training horizon (`2005-03-01` → `2005-03-11`) is a complete logging blackout; early stopping restores the lowest-validation-loss checkpoint before training overfits to zero-count windows.
-# - **Forecasting & calibration:** The causal `QuantileForecaster` cuts test RMSE by **19.5%** relative to persistence `y(t-1)` and beats all constant baselines. Raw `q99` slightly under-covers due to heavy-tailed burst regimes, which conformal calibration corrects online using balanced daytime/nighttime buffers (`60` active / `61` quiet hours).
-# - **Actionable SOC triage:** Raising `risk_threshold` to `0.65` with BH-FDR conformal gating eliminates hundreds of Priority-3 ICMP singleton episodes while retaining **100.0% of Priority-1 alerts**, surfacing clear multi-step incidents including WebDAV/HTTP exploit sweeps (`2005-03-24`), a 2,229-alert MySQL bot scan (`2005-03-26`), MS-SQL worm propagation (`2005-03-29`), and CodeRed v2 / `cmd.exe` web attacks (`2005-03-25`).
+# - **Causal blackout masking & ACI-CQR:** Excluding the 226-hour logging blackout (`2005-03-01` → `2005-03-11`) strictly inside the training horizon cuts test RMSE to `5.553` (**+21.4%** skill vs. persistence), achieves **`98.95%`** raw `q99` coverage (**`93.59%`** on non-zero bursts), and calibrates to **`99.04%`** under online ACI-CQR.
+# - **Extrapolation-free conformal & sequential CUSUM:** Cross-channel pooled diurnal calibration eliminates ad-hoc exponential tail extrapolation (`0 / 13` extrapolated flags across `7` BH-flagged SIDs), keeps sensor-wide dependence-free e-values calibrated (`1 / 281`, `0.4%` at `alpha=2%`), and catches multi-hour assault waves via the Conformal CUSUM e-detector (`3 / 281` hours, peak `M = 103.67`).
+# - **Honest RBA & multi-stage SOC triage:** Directed SID variety and peer fan-out achieve **0.9769** bypass-free Priority-1 AUROC (**`0.9407`** behavioral-only with `rule_level=0`, `87.9%` risk-only P1 recall at just `3.4%` non-P1 escalation). GraphWeaver joint Time-Cosine correlation compresses **19,774** alerts into **81** episodes (**99.59%** reduction, `31` singletons), surfacing **17 multi-stage ATT&CK incidents** (`Init Access → Execution`, `Recon → Init Access → Execution`) with **100.0% Priority-1 recall**.

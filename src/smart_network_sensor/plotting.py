@@ -1100,8 +1100,9 @@ def plot_conformal_pvalues(
     figsize: tuple[float, float] = (11.4, 4.5),
     annotate_top: int = 0,
     sid_labels: Mapping[str, str] | None = None,
+    show_cusum: bool = True,
 ) -> Figure:
-    """Plot sensor-wide calibrated conformal p-values on a log scale with threshold alpha."""
+    """Plot sensor-wide conformal p-values and optional Conformal CUSUM e-detector on log scale."""
     validated_figsize = _validate_figsize(figsize)
     validate_probability(alpha, "alpha")
     validate_non_negative_int(annotate_top, "annotate_top")
@@ -1122,16 +1123,66 @@ def plot_conformal_pvalues(
     )
     n_flagged = int(np.sum(np.isfinite(pvals) & (pvals <= alpha_f)))
 
+    has_cusum = (
+        show_cusum
+        and not result.cusum_e_values.is_empty()
+        and len(result.cusum_e_values) == len(pvals)
+    )
+    cusum_p: NDArray[np.float64] | None = None
+    n_cusum_flagged = 0
+    if has_cusum:
+        cusum_arr = np.asarray(result.cusum_e_values.cast(pl.Float64).to_numpy(), dtype=np.float64)
+        cusum_p = np.clip(1.0 / np.maximum(cusum_arr, 1e-12), 1e-12, 1.0)
+        n_cusum_flagged = int(np.sum(np.isfinite(cusum_p) & (cusum_p <= alpha_f)))
+
     fig, ax = plt.subplots(figsize=validated_figsize, constrained_layout=True)
     try:
         dates_s = result.sid_p_values["Date"]
         _plot_indexed_series(
-            ax, dates_s, pvals, ylabel="Conformal p-value", series_color=THEME_COLORS["primary"]
+            ax,
+            dates_s,
+            pvals,
+            ylabel="Conformal p-value / 1/M_t",
+            series_color=THEME_COLORS["primary"],
         )
+        handles: list[Artist] = [
+            Line2D(
+                [0],
+                [0],
+                color=THEME_COLORS["primary"],
+                lw=1.8,
+                label="Sensor-wide p-value (per bucket)",
+            )
+        ]
+        if cusum_p is not None:
+            x_vals = _prepare_x_axis(ax, dates_s, len(cusum_p))
+            ax.plot(
+                x_vals,
+                cusum_p,
+                color=THEME_COLORS["teal"],
+                linestyle=(0, (4, 2.5)),
+                linewidth=1.65,
+                alpha=0.92,
+                zorder=4,
+            )
+            handles.append(
+                Line2D(
+                    [0],
+                    [0],
+                    color=THEME_COLORS["teal"],
+                    linestyle=(0, (4, 2.5)),
+                    lw=1.7,
+                    label="Conformal CUSUM 1/M_t (sequential)",
+                )
+            )
+
         ax.set_yscale("log")
 
-        finite_p = pvals[np.isfinite(pvals)]
-        min_p = float(np.min(finite_p)) if finite_p.size > 0 else alpha_f
+        all_finite = [pvals[np.isfinite(pvals)]]
+        if cusum_p is not None:
+            all_finite.append(cusum_p[np.isfinite(cusum_p)])
+        merged_finite = np.concatenate(all_finite)
+        min_p = float(np.min(merged_finite)) if merged_finite.size > 0 else alpha_f
         y_bottom = max(1e-13, min(min_p * 0.25, alpha_f * 0.05))
         ax.set_ylim(y_bottom, 2.6)
 
@@ -1165,7 +1216,12 @@ def plot_conformal_pvalues(
                 s_mat = result.nonconformity_scores.select(sid_cols).to_numpy()
                 dates_list = dates_s.to_list()
                 min_sep = max(1, len(pvals) // 12)
+                # Prefer instantaneous rejections; fall back to sharpest sequential CUSUM alerts
                 candidate_idx = [int(i) for i in np.argsort(pvals) if pvals[i] <= alpha_f]
+                plot_series = pvals
+                if not candidate_idx and cusum_p is not None:
+                    candidate_idx = [int(i) for i in np.argsort(cusum_p) if cusum_p[i] <= alpha_f]
+                    plot_series = cusum_p
                 chosen: list[int] = []
                 for idx in candidate_idx:
                     if all(abs(idx - prev) >= min_sep for prev in chosen):
@@ -1187,7 +1243,7 @@ def plot_conformal_pvalues(
                     desc = _shorten_rule_label(desc, max_len=38)
 
                     pt_x = float(mdates.date2num(dates_list[idx]))
-                    pt_y = float(pvals[idx])
+                    pt_y = float(plot_series[idx])
                     rel_x = (pt_x - x_lo) / x_span
                     rel_y = (math.log10(pt_y) - log_lo) / log_span
 
@@ -1232,13 +1288,15 @@ def plot_conformal_pvalues(
 
         style_ax(ax, grid_axis="y", hide_left=True)
         bucket_unit = "bucket" if len(pvals) == 1 else "buckets"
+        cusum_note = f" · CUSUM: {n_cusum_flagged} flagged" if cusum_p is not None else ""
         add_figure_header(
             fig,
-            "Calibrated Conformal Sensor p-Values",
+            "Calibrated Conformal Sensor p-Values & Sequential CUSUM",
             (
-                f"Shaded rejection zone marks sensor-wide anomalies (p ≤ {alpha_f:g}) · "
-                f"{n_flagged} of {len(pvals)} test {bucket_unit} flagged"
+                f"Shaded rejection zone marks anomalies (≤ {alpha_f:g}) · "
+                f"{n_flagged} of {len(pvals)} test {bucket_unit} flagged{cusum_note}"
             ),
+            legend_handles=handles if cusum_p is not None else None,
         )
     except Exception:
         plt.close(fig)

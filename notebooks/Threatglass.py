@@ -23,9 +23,10 @@
 # | At a glance | Outcome |
 # | :--- | :--- |
 # | **Capture scope** | 469,010 raw alerts · 1,299 unique SIDs · 366 daily buckets (no silent gaps) |
-# | **Forecasting skill** | `QuantileForecaster` cuts test RMSE by **19.6%** vs. persistence (`11.366` vs. `14.132`); `q99` coverage **98.98%** |
-# | **SOC compression** | **120,512** test alerts → **1,194** episodes (**99.01%** reduction) with **100.00% Priority-1 recall** (65,828 / 65,828) |
-# | **Standout incidents** | RedKit/Sakura & Blackhole exploit kits, injected iframe campaigns, Zbot C2, and `.xxx`/`.tk` DNS spikes |
+# | **Forecasting & ACI-CQR** | `QuantileForecaster` cuts test RMSE by **19.6%** vs. persistence (`11.366` vs. `14.132`); `q99` **98.98%** (`98.97%` ACI-CQR) |
+# | **Exact conformal + CUSUM** | Pooled daily calibration (`m_eff > 4,100`) flags **1 / 100** sharp burst SID (`.tk` DNS) with **0 extrapolated ranks** |
+# | **RBA & GraphWeaver guard** | Bypass-free **AUROC 0.8414** (`90.5%` top-20% P1 precision); auto-excludes **13 DNS/UPnP hubs** (`4.2.2.3`, `8.8.8.8`, `239.255.255.250`), bounding max episode fan-out to **79 hosts** |
+# | **SOC compression** | **120,512** test alerts → **1,621** episodes (**98.65%** reduction, **1,312** multi-stage, **100.00%** P1 recall) |
 #
 # **Pipeline:** `1. Profile` → `2. Causal Split` → `3. Quantile Forecast` → `4. Conformal Detection` → `5. Risk & Episodes` → `6. SOC Takeaways`
 
@@ -122,6 +123,8 @@ scaler, split = timeseries.prepare_forecast_split(
     lookback=SPEC.lookback,
     train_ratio=SPEC.train_ratio,
     val_ratio=SPEC.val_ratio,
+    mask_outages=SPEC.mask_outages,
+    min_outage_buckets=SPEC.min_outage_buckets,
 )
 split_dates = [
     *([("Val", split.val_index[0])] if split.val_index is not None else []),
@@ -161,6 +164,7 @@ train_res = model.train_quantile_forecaster(
     split.train_y,
     val_x=split.val_x,
     val_y=split.val_y,
+    sample_weights=split.train_weights,
     config=SPEC.forecast_config,
 )
 plotting.plot_training_history(train_res, mark_best=True)
@@ -184,18 +188,20 @@ reporting.render_table(
 )
 
 # %% [markdown]
-# ### Tail coverage calibration
+# ### Tail coverage calibration (overall, non-zero & ACI-CQR)
 
 # %%
 reporting.render_table(
     eval_res.quantile_calibration,
-    title="Empirical Quantile Coverage on Test Horizon",
-    subtitle="Near-exact upper-tail calibration: q99 empirical 98.98% vs. 99.0% nominal",
+    title="Empirical & ACI-CQR Quantile Coverage on Test Horizon",
+    subtitle="Near-exact upper-tail calibration: q99 empirical 98.98% (97.91% non-zero) · ACI-CQR 98.97%",
     formats={
         "Nominal (%)": "{:.1f}%",
         "Empirical (%)": "{:.2f}%",
+        "Non-Zero (%)": "{:.2f}%",
         "Gap (pp)": "{:+.2f}",
         "Pinball Loss": "{:.4f}",
+        "ACI-CQR (%)": "{:.2f}%",
     },
 )
 
@@ -205,7 +211,7 @@ reporting.render_table(
 # %%
 plotting.plot_quantile_fan(
     eval_res.test_actual,
-    eval_res.test_forecast,
+    eval_res.calibrated_forecast or eval_res.test_forecast,
     top_k=4,
     sid_labels=sid_labels,
     ylabel=ylabel,
@@ -213,10 +219,10 @@ plotting.plot_quantile_fan(
 plt.show()
 
 # %% [markdown]
-# ## 4. Online conformal anomaly detection
-# Calibrate causal upper-tail conformal p-values on the 53-day validation horizon with anomaly-gated online updates and Benjamini-Hochberg (BH-FDR) multiplicity control across the 100 daily channels.
+# ## 4. Exact pooled conformal detection, e-values & sequential CUSUM
+# Pool standardized upper-tail nonconformity scores across all 100 daily channels over the 53-day validation horizon (`m_eff > 4,100`), giving **100% exact finite-sample BH-FDR ranks (0 extrapolated flags)** alongside dependence-free direct conformal e-values and the sequential Conformal CUSUM e-detector.
 #
-# ### Calibration health & detection rate
+# ### Calibration health, exactness & sequential e-values
 
 # %%
 conformal_res = conformal.detect_conformal_anomalies(
@@ -235,8 +241,8 @@ reporting.render_table(
         cal_dates=split.val_index,
         alerts=snort_df,
     ),
-    title="Conformal Calibration & Detection Summary",
-    subtitle="Pooled daily calibration buffer with BH-FDR multiplicity control",
+    title="Conformal Calibration, Exactness & Sequential CUSUM Summary",
+    subtitle="Cross-channel pooled daily buffer (0 extrapolated flags) with direct e-values & CUSUM",
     key_column="Metric",
     wrap_columns={"Value"},
 )
@@ -271,10 +277,10 @@ plotting.plot_conformal_pvalues(
 plt.show()
 
 # %% [markdown]
-# ## 5. Multi-scale risk scoring & episode correlation
-# Score all raw alerts (retaining all sparse Priority-1 exploit signatures outside the top-100 volume set), audit escalation triggers, and correlate related detonations into attack episodes via Time-Cosine graphs.
+# ## 5. Multi-scale directed RBA, GraphWeaver hub guards & MITRE episode correlation
+# Score all raw alerts with directed RBA (periodicity + multicast/broadcast damping and calibrated conformal surprisal), audit bypass-free prioritization quality (`AUROC`, `AUPRC`, and auto-discovered infrastructure hubs), and correlate related detonations with GraphWeaver causal hub exclusion (`4.2.2.3`, `8.8.8.8`, `239.255.255.250`) and span-capped joint Time-Cosine graphs.
 #
-# ### Episode timeline & escalation triggers
+# ### Bypass-free RBA prioritization & hub audit
 
 # %%
 test_start = split.test_index[0]
@@ -283,6 +289,25 @@ risk_scores = correlation.score_alert_risk(
     sid_p_values=conformal_res.sid_p_values,
     freq=frequency,
 )
+reporting.render_table(
+    reporting.summarize_risk_quality(
+        snort_df,
+        risk_scores=risk_scores,
+        sid_p_values=conformal_res.sid_p_values,
+        freq=frequency,
+        test_start=test_start,
+        risk_threshold=SPEC.risk_threshold,
+    ),
+    title="Bypass-Free Risk Prioritization Quality & Causal Hubs",
+    subtitle="Threshold-free AUROC/AUPRC evaluated without the P1 bypass plus auto-detected infrastructure hubs",
+    key_column="Metric",
+    wrap_columns={"Value"},
+)
+
+# %% [markdown]
+# ### Episode timeline & escalation triggers
+
+# %%
 escalation = reporting.summarize_escalation(
     snort_df,
     risk_scores=risk_scores,
@@ -308,16 +333,16 @@ plotting.plot_episodes_overview(
 plt.show()
 
 # %% [markdown]
-# ### Priority-ranked attack episodes
+# ### Priority-ranked attack episodes (MITRE ATT&CK kill chain)
 
 # %%
 reporting.render_table(
     reporting.format_episodes_table(episodes, top_n=10),
     title="Top 10 Correlated Attack Episodes",
-    subtitle="Ranked by peak alert risk",
+    subtitle="Ranked by peak alert risk with MITRE ATT&CK tactic progression and hub-guarded host counts",
     badge_columns={"Min Priority": reporting.PRIORITY_BADGE_STYLES},
     formats={"Max Risk": "{:.3f}", "Min Priority": reporting.format_priority_badge},
-    wrap_columns={"Top Descriptions"},
+    wrap_columns={"Kill Chain", "Top Descriptions"},
 )
 
 # %% [markdown]
@@ -329,6 +354,6 @@ summary
 
 # %% [markdown]
 # ## 6. Key findings & takeaways
-# - **Probabilistic calibration:** Causal top-100 selection cuts test RMSE by **19.6% vs. persistence** (`11.366` vs. `14.132`) while achieving near-exact tail coverage (`q99` empirical `98.98%` vs. `99.0%` nominal, `-0.02 pp` gap).
-# - **Multiple-testing control:** Applying BH-FDR across the 100 daily channels eliminates the wall of false-positive red shading, cutting flagged SIDs from `57` under unadjusted `alpha=0.02` down to `6` sharp burst signatures (`.xxx` policy spikes, Zbot covert DNS C2, `.tk` lookups).
-# - **Malware-heavy corpus dynamics:** Because `54.6%` of Threatglass test alerts (`65,828`) are Priority-1 exploit/trojan signatures (Blackhole, RedKit/Sakura exploit kits, Anunak APT DNS), mandatory P1 retention dominates escalation. Shared infrastructure IPs such as public DNS (`4.2.2.3`) and UPnP multicast (`239.255.255.250`) also act as graph hubs across sandbox runs; in a production SOC, allow-listing known resolver/multicast endpoints before correlation prevents unrelated hosts from chaining via shared DNS traffic.
+# - **Probabilistic & ACI-CQR calibration:** Causal top-100 selection cuts test RMSE by **19.6% vs. persistence** (`11.366` vs. `14.132`) with near-exact upper-tail coverage (`q99` empirical `98.98%`, non-zero `97.91%`, online ACI-CQR `98.97%`).
+# - **Extrapolation-free multiple testing:** Cross-channel pooled calibration (`m_eff > 4,100`) eliminates ad-hoc exponential tail extrapolation (`0 / 1` extrapolated flags), cleanly isolating the sharp `.tk` DNS surge without false-positive wall shading.
+# - **Automated GraphWeaver black-hole prevention:** Causally inspecting historical infrastructure-port fan-in automatically detects and excludes **13 shared hubs**—including public DNS resolvers (`4.2.2.3`, `4.2.2.5`, `8.8.8.8`) and UPnP multicast (`239.255.255.250`)—without any hardcoded IP allow-list. Combined with span-capped joint Time-Cosine correlation and directed RBA (`AUROC = 0.8414`, holding non-P1 risk escalation to **`7.4%`**), max episode host fan-out is bounded to **`79` hosts** while reconstructing **1,312 multi-stage ATT&CK campaigns** (Blackhole, RedKit/Sakura, X20 EK, Zbot C2) at **98.65% compression** and **100.0% P1 recall**.
