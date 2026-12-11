@@ -503,7 +503,9 @@ def test_prepare_forecast_split_creates_leak_free_train_val_test_windows() -> No
     assert split.val_index[-1] < split.test_index[0]
 
     expected_test = (
-        df.filter(pl.col("Date").is_in(split.test_index)).select(["100", "200"]).to_numpy()
+        df.filter(pl.col("Date").is_in(split.test_index.implode()))
+        .select(["100", "200"])
+        .to_numpy()
     )
     np.testing.assert_allclose(
         scaler.inverse_transform(split.test_y),
@@ -565,3 +567,49 @@ def test_select_top_sids_causal_training_selection_eliminates_test_leakage() -> 
         select_top_sids(alerts, "h", n_sids=2, train_ratio=0.5, lookback=-1)
     with pytest.raises(ValueError, match="No alerts fall within"):
         select_top_sids(alerts, "h", n_sids=2, selection_end=t0 - timedelta(hours=1))
+
+
+def test_detect_outage_mask_and_prepare_forecast_split_masks_blackout_rows() -> None:
+    from smart_network_sensor.timeseries import detect_outage_mask
+
+    # 80 hours total: hours 10..39 (30 consecutive hours) are a total sensor blackout,
+    # whereas hours 45..50 (6 hours) are a short overnight lull (< min_run=24).
+    dates = _date_range(datetime(2026, 1, 1), 80)
+    c1 = np.full(80, 10.0, dtype=np.float64)
+    c2 = np.full(80, 4.0, dtype=np.float64)
+    c1[10:40] = 0.0
+    c2[10:40] = 0.0
+    c1[45:51] = 0.0
+    c2[45:51] = 0.0
+
+    df = pl.DataFrame({"Date": dates, "100": c1, "200": c2})
+    mask = detect_outage_mask(df, min_run=24)
+    assert int(mask.sum()) == 30
+    assert mask[10:40].all()
+    assert not mask[45:51].any()
+
+    scaler_masked, split_masked = prepare_forecast_split(
+        df,
+        ["100", "200"],
+        lookback=4,
+        train_ratio=0.70,
+        val_ratio=0.15,
+        mask_outages=True,
+        min_outage_buckets=24,
+    )
+    scaler_unmasked, split_unmasked = prepare_forecast_split(
+        df,
+        ["100", "200"],
+        lookback=4,
+        train_ratio=0.70,
+        val_ratio=0.15,
+        mask_outages=False,
+    )
+
+    assert split_masked.outage_bucket_count == 30
+    assert split_masked.train_weights is not None
+    assert int((split_masked.train_weights == 0.0).sum()) == 30
+    assert split_unmasked.outage_bucket_count == 0
+    assert split_unmasked.train_weights is None
+    # Active-row scaler must reflect the true active mean (~8.6) rather than blackout-diluted (~4.5)
+    assert scaler_masked.scales_[0] > scaler_unmasked.scales_[0] * 1.5

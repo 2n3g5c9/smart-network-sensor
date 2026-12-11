@@ -23,9 +23,10 @@
 # | At a glance | Outcome |
 # | :--- | :--- |
 # | **Capture scope** | 25,742 raw alerts · 644 unique SIDs · 93 hourly buckets (14h overnight exercise pause) |
-# | **Forecasting skill** | `QuantileForecaster` beats persistence by **+7.9%** RMSE (`1.442` vs. `1.565`) and legacy LSTM by **+69.3%** |
-# | **SOC compression** | **3,539** test alerts → **2** episodes (**99.94%** reduction) with **100.00% Priority-1 recall** (481 / 481) |
-# | **Standout incident** | Morning red-team assault (`09:38 → 12:34`): ClamAV SMTP injection, IIS Unicode probes, and `admin.php` sweeps |
+# | **Forecasting & ACI-CQR** | `QuantileForecaster` beats persistence by **+7.9%** RMSE (`1.442` vs. `1.565`) and LSTM by **+69.3%**; `q99` **99.76%** (`99.88%` ACI-CQR) |
+# | **Bypass-free RBA** | **AUROC 0.8709**, **AUPRC 0.5094**, **90.0%** risk-only P1 recall via periodicity damping + directed peer fan-in |
+# | **SOC compression** | **3,539** test alerts → **18** focused wave episodes (**99.49%** reduction, **9** multi-stage, **100.00%** P1 recall) |
+# | **Standout incidents** | Morning red-team assault waves (`09:38 → 12:34`): ClamAV SMTP RCE, `admin.php` sweeps, SQLi, and IIS Unicode probes |
 #
 # **Pipeline:** `1. Profile` → `2. Causal Split` → `3. Quantile Forecast` → `4. Conformal Detection` → `5. Risk & Episodes` → `6. SOC Takeaways`
 
@@ -122,6 +123,8 @@ scaler, split = timeseries.prepare_forecast_split(
     lookback=SPEC.lookback,
     train_ratio=SPEC.train_ratio,
     val_ratio=SPEC.val_ratio,
+    mask_outages=SPEC.mask_outages,
+    min_outage_buckets=SPEC.min_outage_buckets,
 )
 split_dates = [
     *([("Val", split.val_index[0])] if split.val_index is not None else []),
@@ -162,6 +165,7 @@ train_res = model.train_quantile_forecaster(
     split.train_y,
     val_x=split.val_x,
     val_y=split.val_y,
+    sample_weights=split.train_weights,
     config=SPEC.forecast_config,
 )
 plotting.plot_training_history(train_res, mark_best=True)
@@ -185,19 +189,21 @@ reporting.render_table(
 )
 
 # %% [markdown]
-# ### Tail coverage calibration
-# As with SotM34, sparse hourly buckets cause `q50` empirical coverage to exceed 50% when zeros match; `q90` and `q99` track upper-tail bursts accurately (`99.76%` at `q99`).
+# ### Tail coverage calibration (overall, non-zero & ACI-CQR)
+# Because `98.4%` of hourly test cells are zero, overall `q50` coverage sits at `98.92%`; **Non-Zero (%)** exposes true active-bucket coverage (`85.0%` at raw `q99`), while online **ACI-CQR** calibrates `q99` to `99.88%`.
 
 # %%
 reporting.render_table(
     eval_res.quantile_calibration,
-    title="Empirical Quantile Coverage on Test Horizon",
+    title="Empirical & ACI-CQR Quantile Coverage on Test Horizon",
     subtitle="Upper-tail intervals cover the 09:00 red-team spike after onset",
     formats={
         "Nominal (%)": "{:.1f}%",
         "Empirical (%)": "{:.2f}%",
+        "Non-Zero (%)": "{:.2f}%",
         "Gap (pp)": "{:+.2f}",
         "Pinball Loss": "{:.4f}",
+        "ACI-CQR (%)": "{:.2f}%",
     },
 )
 
@@ -207,7 +213,7 @@ reporting.render_table(
 # %%
 plotting.plot_quantile_fan(
     eval_res.test_actual,
-    eval_res.test_forecast,
+    eval_res.calibrated_forecast or eval_res.test_forecast,
     top_k=4,
     sid_labels=sid_labels,
     ylabel=ylabel,
@@ -215,10 +221,10 @@ plotting.plot_quantile_fan(
 plt.show()
 
 # %% [markdown]
-# ## 4. Regime-aware conformal anomaly detection
-# Calibrate causal upper-tail conformal p-values across both active daytime (`11` hours) and quiet nighttime (`9` hours) validation buffers, with anomaly-gated online updates and BH-FDR multiplicity control.
+# ## 4. Exact pooled conformal detection & finite-sample resolution audit
+# Pool standardized nonconformity scores across all 100 channels within daytime (`11h`) and nighttime (`9h`) validation buffers. Crucially, exact finite-sample pooled BH across $K$ SIDs requires $m_{\text{regime}} \ge 1/\alpha = 50$ calibration buckets ($1 / (m_{\text{regime}} \cdot K + 1) \le \alpha / K$); on a compact 20-hour validation horizon (`m_eff ≈ 865`, floor `0.00115 > 0.00020`) that itself contains prior exercise assaults, exact pooled conformal honestly abstains (`0` fabricated exponential-tail flags) rather than inventing parametric p-values, handing detection cleanly to alert-level RBA in Section 5.
 #
-# ### Calibration health & regime occupancy
+# ### Calibration health, exactness & sequential e-values
 
 # %%
 conformal_res = conformal.detect_conformal_anomalies(
@@ -237,8 +243,8 @@ reporting.render_table(
         cal_dates=split.val_index,
         alerts=snort_df,
     ),
-    title="Conformal Calibration & Detection Summary",
-    subtitle="Both diurnal buffers exceed min_regime_samples=8 on the 20-hour validation horizon",
+    title="Conformal Calibration, Exactness & Sequential CUSUM Summary",
+    subtitle="Honest finite-sample resolution floor (0 extrapolated flags) on a compact 20h validation split",
     key_column="Metric",
     wrap_columns={"Value"},
 )
@@ -273,11 +279,10 @@ plotting.plot_conformal_pvalues(
 plt.show()
 
 # %% [markdown]
-# ## 5. Multi-scale risk scoring & episode correlation
-# Score all raw alerts over the exact test horizon and correlate escalated alerts into attack episodes via Time-Cosine graphs.
+# ## 5. Multi-scale directed RBA, bypass-free audit & MITRE episode correlation
+# Score all raw alerts over the exact test horizon: clockwork periodicity + multicast damping crushes the 1,607 routine 29.6-second PIM router hellos (`224.0.0.13`, `CV=0.01`), while directed peer fan-in lifts the 189-source distributed ClamAV SMTP RCE wave (`SID 12592`) above the risk threshold without relying on the Priority-1 bypass. Joint Time-Cosine correlation then separates the morning assault into focused multi-stage waves.
 #
-# ### Episode timeline & escalation triggers
-# Across the 25-hour test horizon, the 3-hour morning assault wave (`09:38 → 12:34`) separates from the earlier single-alert probe at `09:19`.
+# ### Bypass-free RBA prioritization audit
 
 # %%
 test_start = split.test_index[0]
@@ -286,6 +291,25 @@ risk_scores = correlation.score_alert_risk(
     sid_p_values=conformal_res.sid_p_values,
     freq=frequency,
 )
+reporting.render_table(
+    reporting.summarize_risk_quality(
+        snort_df,
+        risk_scores=risk_scores,
+        sid_p_values=conformal_res.sid_p_values,
+        freq=frequency,
+        test_start=test_start,
+        risk_threshold=SPEC.risk_threshold,
+    ),
+    title="Bypass-Free Risk Prioritization Quality",
+    subtitle="Periodicity damping + directed fan-in achieve 90.0% risk-only P1 recall without the P1 bypass",
+    key_column="Metric",
+    wrap_columns={"Value"},
+)
+
+# %% [markdown]
+# ### Episode timeline & escalation triggers
+
+# %%
 escalation = reporting.summarize_escalation(
     snort_df,
     risk_scores=risk_scores,
@@ -311,16 +335,16 @@ plotting.plot_episodes_overview(
 plt.show()
 
 # %% [markdown]
-# ### Priority-ranked attack episodes
+# ### Priority-ranked attack episodes (MITRE ATT&CK kill chain)
 
 # %%
 reporting.render_table(
     reporting.format_episodes_table(episodes, top_n=10),
     title="Correlated Attack Episodes",
-    subtitle="All 481 Priority-1 test alerts collapse into 2 separate incidents",
+    subtitle="Joint Time-Cosine separates the morning assault into focused multi-stage red-team waves",
     badge_columns={"Min Priority": reporting.PRIORITY_BADGE_STYLES},
     formats={"Max Risk": "{:.3f}", "Min Priority": reporting.format_priority_badge},
-    wrap_columns={"Top Descriptions"},
+    wrap_columns={"Kill Chain", "Top Descriptions"},
 )
 
 # %% [markdown]
@@ -332,6 +356,6 @@ summary
 
 # %% [markdown]
 # ## 6. Key findings & takeaways
-# - **Active diurnal buffers on a short capture:** Expanding the validation split to `25%` (`20` hours: `11` active, `9` quiet) keeps both regime buffers above `min_regime_samples=8` while noting transparently that small `m` relies on exponential tail extrapolation to reach `p <= 0.02`.
-# - **Beating persistence on sparse exercise traffic:** With leak-free causal SID selection and a 20-hour validation horizon, `QuantileForecaster` beats naive persistence `y(t-1)` on both RMSE (`1.442` vs. `1.565`, `+7.9%` skill) and MAE (`0.510` vs. `0.556`).
-# - **Red-team assault wave reconstruction:** Across `3,539` test-horizon alerts, correlation collapses the morning assault (`2009-11-11 09:38` → `12:34`) into a single primary Priority-1 episode (`480/481` P1 alerts covering `SMTP ClamAV recipient command injection`, IIS Unicode probes, and `WEB-PHP admin.php access` against the two core Blue Team servers, plus `1` early P1 probe at `09:19`), achieving **99.94% compression** (`2` episodes) and **100.0% Priority-1 recall**. Meanwhile, the steady post-exercise PIM multicast plateau (`BAD-TRAFFIC IP Proto 103 PIM`, ~122/hr after `16:00`) is quickly absorbed by the RevIN local-mean anchor after its onset, keeping analyst focus on the real attack wave.
+# - **Honest finite-sample conformal boundaries:** With only `20` validation hours (`11` active, `9` quiet), the exact pooled BH threshold $1/(m_{\text{regime}} \cdot K + 1) \le \alpha/K$ requires $m_{\text{regime}} \ge 1/\alpha = 50$ buckets. Removing ad-hoc exponential tail extrapolation avoids fabricated p-values (`0` extrapolated flags) while preserving exact Type-I error validity.
+# - **Periodicity damping & directed fan-in:** In the 25-hour test horizon, `45.4%` of raw alerts (`1,607 / 3,539`) are clockwork `29.55s` PIM multicast hellos (`224.0.0.13`, `CV=0.01`), while `91%` of Priority-1 alerts (`438`) are single-SID distributed ClamAV SMTP attacks (`189` sources → `7.204.241.161`). Periodicity + multicast damping crushes PIM noise to `~0.07` and directed peer fan-in achieves **0.8709 bypass-free RBA AUROC**, **0.5094 AUPRC**, and **90.0% risk-only P1 recall** without relying on the P1 floor bypass.
+# - **Multi-stage wave reconstruction:** Joint Time-Cosine correlation compresses `3,539` test alerts into **`18` focused episodes (`99.49%` reduction, `9` multi-stage `Recon → Execution` incidents, `100.0%` P1 recall)** across `WEB-PHP admin.php`, Poison Null Byte, SQL injection, IIS `cmd.exe`, and ClamAV SMTP exploitation.

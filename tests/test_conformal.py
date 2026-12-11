@@ -309,3 +309,96 @@ def test_conformal_fdr_control_bh_suppresses_borderline_noise_and_keeps_true_spi
     bad_fdr: Any = "bonferroni"
     with pytest.raises(ValueError, match="fdr_control"):
         ConformalConfig(fdr_control=bad_fdr)
+    bad_mode: Any = "invalid_mode"
+    with pytest.raises(ValueError, match="calibration_mode"):
+        ConformalConfig(calibration_mode=bad_mode)
+
+
+def test_pooled_conformal_exact_ranks_direct_evalues_ebh_cusum_and_wilson_hmp() -> None:
+    # 80 calibration buckets x 50 SIDs (m_eff ~ 2,750 > K/alpha = 2,500) -> exact BH & e-BH
+    cal_idx = _date_range(datetime(2026, 1, 1), 80)
+    test_idx = _date_range(datetime(2026, 1, 4, 8), 8)
+    cols = [str(3000 + i) for i in range(50)]
+
+    cal_arr = np.zeros((80, 50), dtype=np.float64)
+    cal_arr[0, :5] = 1.5
+    cal_actual = pl.concat(
+        [cal_idx.to_frame(), pl.from_numpy(cal_arr, schema=cols)], how="horizontal"
+    )
+    cal_pred = pl.concat(
+        [cal_idx.to_frame(), pl.from_numpy(np.zeros((80, 50)), schema=cols)], how="horizontal"
+    )
+
+    test_arr = np.zeros((8, 50), dtype=np.float64)
+    # Sustained 3-hour multi-channel attack across rows 3, 4, 5
+    test_arr[3, 0] = 60.0
+    test_arr[4, 0] = 80.0
+    test_arr[4, 1] = 75.0
+    test_arr[5, 0] = 70.0
+    test_actual = pl.concat(
+        [test_idx.to_frame(), pl.from_numpy(test_arr, schema=cols)], how="horizontal"
+    )
+    test_pred = pl.concat(
+        [test_idx.to_frame(), pl.from_numpy(np.zeros((8, 50)), schema=cols)], how="horizontal"
+    )
+
+    pooled_bh = detect_conformal_anomalies(
+        test_actual,
+        test_pred,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_pred,
+        config=ConformalConfig(
+            alpha=0.02,
+            regime_aware=False,
+            calibration_mode="pooled",
+            combination="e_value",
+            fdr_control="bh",
+        ),
+    )
+    # 100% exact finite-sample ranks -> ZERO ad-hoc tail extrapolation
+    assert pooled_bh.extrapolated_flag_count == 0
+    assert pooled_bh.min_effective_calibration > 2000.0
+    assert "3000" in pooled_bh.anomalies
+    assert "3001" in pooled_bh.anomalies
+    assert float(pooled_bh.global_e_values[4]) >= 50.0
+    assert float(pooled_bh.global_p_values[4]) <= 0.02
+    # Conformal CUSUM accumulates sequential evidence across hours 3 -> 4 -> 5
+    assert float(pooled_bh.cusum_e_values[5]) > float(pooled_bh.global_e_values[5])
+    assert float(pooled_bh.cusum_e_values[5]) >= 50.0
+
+    # e-BH guarantees FDR <= alpha under arbitrary cross-SID dependence
+    pooled_ebh = detect_conformal_anomalies(
+        test_actual,
+        test_pred,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_pred,
+        config=ConformalConfig(
+            alpha=0.02,
+            regime_aware=False,
+            calibration_mode="pooled",
+            combination="wilson_harmonic",
+            fdr_control="ebh",
+        ),
+    )
+    assert pooled_ebh.extrapolated_flag_count == 0
+    assert "3000" in pooled_ebh.anomalies
+    # Wilson calibrated HMP is strictly more conservative than raw uncalibrated HMP
+    raw_hmp = detect_conformal_anomalies(
+        test_actual,
+        test_pred,
+        freq="h",
+        cal_actual=cal_actual,
+        cal_predicted=cal_pred,
+        config=ConformalConfig(
+            alpha=0.02,
+            regime_aware=False,
+            calibration_mode="pooled",
+            combination="harmonic",
+            fdr_control="bh",
+        ),
+    )
+    assert (
+        pooled_ebh.global_p_values.to_numpy() >= raw_hmp.global_p_values.to_numpy() - 1e-12
+    ).all()

@@ -26,7 +26,9 @@ _MAX_TORCH_SEED: Final[int] = 2**64 - 1
 _FLOAT32_MAX: Final[float] = float(np.finfo(np.float32).max)
 
 
-class _InverseTransformable(Protocol):
+class _Transformable(Protocol):
+    def transform(self, values: Any) -> Any: ...
+
     def inverse_transform(self, values: Any) -> Any: ...
 
 
@@ -211,7 +213,7 @@ class QuantileForecast:
         msg = f"Quantile {q!r} not found in forecast levels {self.levels!r}"
         raise KeyError(msg)
 
-    def inverse_transform(self, scaler: _InverseTransformable) -> QuantileForecast:
+    def inverse_transform(self, scaler: _Transformable | Any) -> QuantileForecast:
         """Map scaled quantile predictions back to raw count units without crossing."""
         slices = [
             np.asarray(scaler.inverse_transform(self.quantiles[:, :, idx]), dtype=np.float64)
@@ -338,16 +340,41 @@ def _seeded_rng(seed: int, device: torch.device) -> Generator[None]:
             yield
 
 
+def _validate_sample_weights(
+    sample_weights: NDArray[np.float64] | None,
+    n_samples: int,
+) -> NDArray[np.float64] | None:
+    if sample_weights is None:
+        return None
+    weights = np.asarray(sample_weights, dtype=np.float64)
+    if weights.ndim != 1 or weights.shape[0] != n_samples:
+        msg = f"sample_weights must be a 1D array of length {n_samples}, got shape {weights.shape}"
+        raise ValueError(msg)
+    if not np.isfinite(weights).all() or bool((weights < 0.0).any()):
+        msg = "sample_weights must contain only finite non-negative values"
+        raise ValueError(msg)
+    if float(weights.sum()) <= 0.0:
+        msg = "sample_weights must have a strictly positive sum"
+        raise ValueError(msg)
+    return weights
+
+
 def _huber_pinball_loss(
     preds: torch.Tensor,
     target: torch.Tensor,
     taus: torch.Tensor,
     delta: float,
+    weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     err = target.unsqueeze(-1) - preds
     abs_err = err.abs()
     huber = torch.where(abs_err <= delta, 0.5 * err.pow(2) / delta, abs_err - 0.5 * delta)
-    return torch.where(err >= 0.0, taus * huber, (1.0 - taus) * huber).mean()
+    elem = torch.where(err >= 0.0, taus * huber, (1.0 - taus) * huber)
+    if weights is None:
+        return elem.mean()
+    w = weights.view(-1, 1, 1)
+    denom = (w.sum() * float(elem.shape[1] * elem.shape[2])).clamp(min=1e-6)
+    return (elem * w).sum() / denom
 
 
 def _train_module[M: nn.Module](
@@ -356,6 +383,7 @@ def _train_module[M: nn.Module](
     *,
     val_x: NDArray[np.float64] | None,
     val_y: NDArray[np.float64] | None,
+    sample_weights: NDArray[np.float64] | None = None,
     device_name: str | None,
     seed: int,
     max_epochs: int,
@@ -364,17 +392,25 @@ def _train_module[M: nn.Module](
     min_delta: float,
     build_components: Callable[
         [torch.device, int, int],
-        tuple[M, torch.optim.Optimizer, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]],
+        tuple[
+            M,
+            torch.optim.Optimizer,
+            Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor],
+        ],
     ],
     model_name: str,
     loss_name: str,
 ) -> TrainingResult[M]:
     tx, ty, vx, vy = _validate_training_arrays(train_x, train_y, val_x, val_y)
+    sw = _validate_sample_weights(sample_weights, tx.shape[0])
     device = torch.device("cpu" if device_name is None else device_name)
 
     n_samples, seq_len, n_features = tx.shape
     x_train_t = _to_float32_tensor(tx, name="train_x", device=device)
     y_train_t = _to_float32_tensor(ty, name="train_y", device=device)
+    sw_train_t = (
+        _to_float32_tensor(sw, name="sample_weights", device=device) if sw is not None else None
+    )
     x_val_t = _to_float32_tensor(vx, name="val_x", device=device) if vx is not None else None
     y_val_t = _to_float32_tensor(vy, name="val_y", device=device) if vy is not None else None
     target_device = x_train_t.device
@@ -392,17 +428,22 @@ def _train_module[M: nn.Module](
             model.train()
             for start in range(0, n_samples, batch_size):
                 end = start + batch_size
+                batch_w = None if sw_train_t is None else sw_train_t[start:end]
+                if batch_w is not None and float(batch_w.sum().item()) <= 0.0:
+                    continue
                 optimizer.zero_grad()
                 preds = model(x_train_t[start:end])
-                loss = loss_fn(preds, y_train_t[start:end])
+                loss = loss_fn(preds, y_train_t[start:end], batch_w)
                 loss.backward()
                 optimizer.step()
 
             model.eval()
             with torch.no_grad():
-                epoch_train_loss = float(loss_fn(model(x_train_t), y_train_t).item())
+                epoch_train_loss = float(loss_fn(model(x_train_t), y_train_t, sw_train_t).item())
                 if x_val_t is not None and y_val_t is not None:
-                    epoch_val_loss: float | None = float(loss_fn(model(x_val_t), y_val_t).item())
+                    epoch_val_loss: float | None = float(
+                        loss_fn(model(x_val_t), y_val_t, None).item()
+                    )
                     monitored = epoch_val_loss
                 else:
                     epoch_val_loss = None
@@ -489,12 +530,20 @@ def train_forecaster(
     ) -> tuple[
         LSTMForecaster,
         torch.optim.Optimizer,
-        Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor],
     ]:
         model = LSTMForecaster(n_features=n_features, neurons=config.neurons).to(target_device)
         criterion = nn.L1Loss()
         optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
-        return model, optimizer, criterion
+
+        def _loss(
+            preds: torch.Tensor,
+            target: torch.Tensor,
+            _weights: torch.Tensor | None,
+        ) -> torch.Tensor:
+            return criterion(preds, target)
+
+        return model, optimizer, _loss
 
     return _train_module(
         train_x,
@@ -519,6 +568,7 @@ def train_quantile_forecaster(
     *,
     val_x: NDArray[np.float64] | None = None,
     val_y: NDArray[np.float64] | None = None,
+    sample_weights: NDArray[np.float64] | None = None,
     config: QuantileTrainingConfig = _DEFAULT_QUANTILE_CONFIG,
 ) -> TrainingResult[QuantileForecaster]:
     """Train a channel-independent ``QuantileForecaster`` with Huberized pinball loss."""
@@ -530,7 +580,7 @@ def train_quantile_forecaster(
     ) -> tuple[
         QuantileForecaster,
         torch.optim.Optimizer,
-        Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor],
     ]:
         model = QuantileForecaster(seq_len=seq_len, quantiles=config.quantiles).to(target_device)
         taus = torch.tensor(config.quantiles, dtype=torch.float32, device=target_device)
@@ -540,8 +590,12 @@ def train_quantile_forecaster(
             weight_decay=config.weight_decay,
         )
 
-        def _loss(preds: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-            return _huber_pinball_loss(preds, target, taus, config.huber_delta)
+        def _loss(
+            preds: torch.Tensor,
+            target: torch.Tensor,
+            weights: torch.Tensor | None,
+        ) -> torch.Tensor:
+            return _huber_pinball_loss(preds, target, taus, config.huber_delta, weights)
 
         return model, optimizer, _loss
 
@@ -550,6 +604,7 @@ def train_quantile_forecaster(
         train_y,
         val_x=val_x,
         val_y=val_y,
+        sample_weights=sample_weights,
         device_name=config.device,
         seed=config.seed,
         max_epochs=config.max_epochs,
@@ -631,3 +686,121 @@ def compute_rmse(y_true: NDArray[np.float64], y_pred: NDArray[np.float64]) -> fl
         raise ValueError(msg)
 
     return float(root_mean_squared_error(true_arr, pred_arr))
+
+
+def calibrate_quantile_aci(
+    val_actual: NDArray[np.float64],
+    val_forecast: QuantileForecast,
+    test_actual: NDArray[np.float64],
+    test_forecast: QuantileForecast,
+    *,
+    scaler: _Transformable | None = None,
+    gamma: float = 0.01,
+    max_history: int = 256,
+) -> QuantileForecast:
+    """Apply causal online Adaptive Conformalized Quantile Regression (ACI-CQR).
+
+    Combines Romano et al.'s Conformalized Quantile Regression with Gibbs & Candes's
+    Adaptive Conformal Inference (JMLR 2024) across pooled channels to self-calibrate
+    upper prediction quantiles (``q > 0.5``) under non-stationary distribution shift.
+    When ``scaler`` is provided, residuals are calibrated in transformed space (e.g.,
+    ``arcsinh``) before inverting back to raw count units.
+    """
+    val_true = _validate_2d_array(val_actual, "val_actual")
+    test_true = _validate_2d_array(test_actual, "test_actual")
+    validate_positive_float(gamma, "gamma")
+    validate_positive_int(max_history, "max_history")
+
+    if val_forecast.levels != test_forecast.levels:
+        msg = f"Quantile level mismatch: val={val_forecast.levels!r}, test={test_forecast.levels!r}"
+        raise ValueError(msg)
+    if val_forecast.median.shape != val_true.shape:
+        msg = (
+            f"Shape mismatch between val_actual {val_true.shape} "
+            f"and val_forecast {val_forecast.median.shape}"
+        )
+        raise ValueError(msg)
+    if test_forecast.median.shape != test_true.shape:
+        msg = (
+            f"Shape mismatch between test_actual {test_true.shape} "
+            f"and test_forecast {test_forecast.median.shape}"
+        )
+        raise ValueError(msg)
+    if val_true.shape[1] != test_true.shape[1]:
+        msg = (
+            f"Feature count mismatch between val_actual ({val_true.shape[1]}) "
+            f"and test_actual ({test_true.shape[1]})"
+        )
+        raise ValueError(msg)
+
+    n_test, n_features = test_true.shape
+    val_y_space = (
+        np.asarray(scaler.transform(val_true), dtype=np.float64) if scaler is not None else val_true
+    )
+    test_y_space = (
+        np.asarray(scaler.transform(test_true), dtype=np.float64)
+        if scaler is not None
+        else test_true
+    )
+
+    calibrated_slices: list[NDArray[np.float64]] = []
+    max_entries = max_history * n_features
+
+    for lvl_idx, level in enumerate(test_forecast.levels):
+        raw_test_slice = test_forecast.quantiles[:, :, lvl_idx]
+        if level <= 0.5:
+            calibrated_slices.append(np.ascontiguousarray(raw_test_slice, dtype=np.float64))
+            continue
+
+        val_q_space = (
+            np.asarray(scaler.transform(val_forecast.quantiles[:, :, lvl_idx]), dtype=np.float64)
+            if scaler is not None
+            else val_forecast.quantiles[:, :, lvl_idx]
+        )
+        test_q_space = (
+            np.asarray(scaler.transform(raw_test_slice), dtype=np.float64)
+            if scaler is not None
+            else raw_test_slice
+        )
+
+        val_res = val_y_space - val_q_space
+        test_res = test_y_space - test_q_space
+        history = val_res.ravel().tolist()
+        if len(history) > max_entries:
+            history = history[-max_entries:]
+
+        alpha_target = 1.0 - float(level)
+        alpha_t = alpha_target
+        cal_space = np.empty_like(test_q_space)
+
+        for t_idx in range(n_test):
+            q_prob = float(np.clip(1.0 - alpha_t, 0.0, 1.0))
+            if q_prob >= 1.0:
+                margin = float(max(history))
+            elif q_prob <= 0.0:
+                margin = float(min(history))
+            else:
+                margin = float(np.quantile(history, q_prob, method="higher"))
+
+            cal_space[t_idx] = test_q_space[t_idx] + margin
+            err_t = float(np.mean(test_y_space[t_idx] > cal_space[t_idx] + 1e-9))
+            alpha_t = float(np.clip(alpha_t + gamma * (alpha_target - err_t), 0.0005, 0.5))
+
+            history.extend(test_res[t_idx].tolist())
+            if len(history) > max_entries:
+                history = history[-max_entries:]
+
+        cal_raw = (
+            np.asarray(scaler.inverse_transform(cal_space), dtype=np.float64)
+            if scaler is not None
+            else np.maximum(0.0, cal_space)
+        )
+        calibrated_slices.append(np.ascontiguousarray(cal_raw, dtype=np.float64))
+
+    stacked = np.sort(np.stack(calibrated_slices, axis=-1), axis=-1)
+    median_idx = next(i for i, q in enumerate(test_forecast.levels) if abs(q - 0.5) < 1e-9)
+    return QuantileForecast(
+        median=np.ascontiguousarray(stacked[:, :, median_idx], dtype=np.float64),
+        quantiles=np.ascontiguousarray(stacked, dtype=np.float64),
+        levels=test_forecast.levels,
+    )

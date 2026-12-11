@@ -197,12 +197,31 @@ def test_evaluate_quantile_split_conformal_and_episode_reporting() -> None:
         "P1 Alerts",
         "Max Risk",
         "Min Priority",
-        "Sources",
-        "Targets",
+        "Hosts",
         "SIDs",
+        "Kill Chain",
         "Top Descriptions",
     ]
     assert int(ep_table["Alerts"][0]) == int(episodes["alert_count"][0])
+
+    from smart_network_sensor import summarize_risk_quality
+
+    rq_tbl = summarize_risk_quality(
+        alerts,
+        risk_scores=risk,
+        sid_p_values=conf.sid_p_values,
+        freq=freq,
+        test_start=test_start,
+        risk_threshold=0.52,
+    )
+    assert rq_tbl.columns == ["Metric", "Value"]
+    rq_map = dict(rq_tbl.iter_rows())
+    assert "Full RBA AUROC / AUPRC (bypass-free)" in rq_map
+    assert "Behavioral-only AUROC (rule_level=0)" in rq_map
+    assert "Causal infrastructure hubs" in rq_map
+    assert "Non-Zero (%)" in ev.quantile_calibration.columns
+    assert "ACI-CQR (%)" in ev.quantile_calibration.columns
+    assert ev.calibrated_forecast is not None
 
     split_tbl = summarize_split(top_df, split, alerts, lookback=6)
     assert split_tbl.columns == [

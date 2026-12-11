@@ -670,3 +670,68 @@ def test_train_and_predict_quantile_forecaster_deterministic_and_beats_1lag_lstm
     )
     true_test = counts[val_end + lookback :]
     assert compute_rmse(true_test, q_raw.median) < compute_rmse(true_test, lstm_pred)
+
+
+def test_train_quantile_forecaster_sample_weights_and_calibrate_quantile_aci() -> None:
+    from smart_network_sensor.model import calibrate_quantile_aci
+
+    rng = np.random.default_rng(19)
+    n_train, n_val, n_test, seq_len, n_feat = 60, 40, 80, 6, 4
+    # Active level around 10, but first 30 training samples are a synthetic zero blackout
+    base = rng.poisson(10.0, size=(n_train + n_val + n_test + seq_len, n_feat)).astype(np.float64)
+    base[:30] = 0.0
+    scaler = ArcsinhScaler(min_scale=1.0).fit(base[30 : n_train + seq_len])
+    z = scaler.transform(base)
+
+    xs = np.stack([z[i : i + seq_len] for i in range(n_train + n_val + n_test)], axis=0)
+    ys = z[seq_len:]
+    tr_x, tr_y = xs[:n_train], ys[:n_train]
+    va_x, va_y = xs[n_train : n_train + n_val], ys[n_train : n_train + n_val]
+    te_x, te_y = xs[n_train + n_val :], ys[n_train + n_val :]
+
+    weights = np.ones(n_train, dtype=np.float64)
+    weights[: 30 - seq_len] = 0.0
+    res_w = train_quantile_forecaster(
+        tr_x,
+        tr_y,
+        val_x=va_x,
+        val_y=va_y,
+        sample_weights=weights,
+        config=QuantileTrainingConfig(max_epochs=80, patience=20, seed=42),
+    )
+    assert res_w.epochs_run >= 1
+
+    # Deliberately under-covering raw forecast -> ACI-CQR must restore nominal coverage online
+    val_true = scaler.inverse_transform(va_y)
+    test_true = scaler.inverse_transform(te_y)
+    q_val_raw = predict_quantile_forecaster(res_w.model, va_x).inverse_transform(scaler)
+    q_test_raw = predict_quantile_forecaster(res_w.model, te_x).inverse_transform(scaler)
+    # Shift raw predictions down to simulate strong under-coverage distribution shift
+    shifted_val = QuantileForecast(
+        median=q_val_raw.median * 0.4,
+        quantiles=q_val_raw.quantiles * 0.4,
+        levels=q_val_raw.levels,
+    )
+    shifted_test = QuantileForecast(
+        median=q_test_raw.median * 0.4,
+        quantiles=q_test_raw.quantiles * 0.4,
+        levels=q_test_raw.levels,
+    )
+    raw_cov99 = float(np.mean(test_true <= shifted_test.level(0.99) + 1e-9))
+    cal_test = calibrate_quantile_aci(
+        val_true,
+        shifted_val,
+        test_true,
+        shifted_test,
+        scaler=scaler,
+        gamma=0.02,
+    )
+    cal_cov99 = float(np.mean(test_true <= cal_test.level(0.99) + 1e-9))
+    assert cal_cov99 > raw_cov99 + 0.10
+    assert cal_cov99 >= 0.94
+    assert (np.diff(cal_test.quantiles, axis=-1) >= -1e-9).all()
+
+    with pytest.raises(ValueError, match="sample_weights"):
+        train_quantile_forecaster(tr_x, tr_y, sample_weights=np.zeros(n_train))
+    with pytest.raises(ValueError, match="sample_weights"):
+        train_quantile_forecaster(tr_x, tr_y, sample_weights=np.ones(n_train - 1))
