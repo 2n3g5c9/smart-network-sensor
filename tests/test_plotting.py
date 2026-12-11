@@ -18,6 +18,7 @@ from smart_network_sensor.conformal import ConformalConfig, detect_conformal_ano
 from smart_network_sensor.correlation import correlate_episodes, score_alert_risk
 from smart_network_sensor.model import LSTMForecaster, QuantileForecast, TrainingResult
 from smart_network_sensor.plotting import (
+    DARK_THEME_COLORS,
     PLOT_RC,
     SERIES_PALETTE,
     THEME_COLORS,
@@ -29,6 +30,7 @@ from smart_network_sensor.plotting import (
     plot_forecast_benchmark,
     plot_quantile_fan,
     plot_sid_timeseries,
+    plot_theme,
     plot_training_history,
     style_ax,
 )
@@ -109,6 +111,26 @@ def test_apply_plot_style_applies_rc_params() -> None:
     assert plt.rcParams["figure.dpi"] == original_dpi
     assert plt.rcParams["axes.spines.top"] == original_top_spine
 
+    with plot_theme("dark"):
+        assert plt.rcParams["figure.facecolor"] == DARK_THEME_COLORS["canvas"]
+        fig_dark, ax_dark = plt.subplots(constrained_layout=True)
+        try:
+            style_ax(ax_dark)
+            add_figure_header(fig_dark, "Dark Title", "Dark subtitle", kicker="Dark", footer="Meta")
+            fig_dark.canvas.draw()
+            assert fig_dark.patch.get_facecolor()[:3] == pytest.approx(
+                matplotlib.colors.to_rgb(DARK_THEME_COLORS["canvas"])
+            )
+        finally:
+            plt.close(fig_dark)
+
+    assert plt.rcParams["figure.facecolor"] != DARK_THEME_COLORS["canvas"]
+
+    with pytest.raises(ValueError, match="theme"):
+        apply_plot_style(cast(Any, "sepia"))
+    with pytest.raises(ValueError, match="theme"), plot_theme(cast(Any, "sepia")):
+        pass
+
 
 def test_plot_sid_timeseries_log_and_linear_scales() -> None:
     dates = _date_range(datetime(2020, 1, 1), 5)
@@ -153,7 +175,7 @@ def test_plot_sid_timeseries_log_and_linear_scales() -> None:
         assert "Linear Series" in _fig_texts(fig_linear)
         assert ax.get_yscale() == "linear"
         assert len(ax.lines) == 1
-        assert tuple(fig_linear.get_size_inches()) == pytest.approx((11.6, 4.9))
+        assert tuple(fig_linear.get_size_inches()) == pytest.approx((11.6, 5.0))
     finally:
         plt.close(fig_linear)
 
@@ -798,7 +820,7 @@ def test_plot_forecast_benchmark_and_style_helpers() -> None:
     try:
         fig_bench.canvas.draw()
         assert len(fig_bench.axes) == 2
-        assert len(fig_bench.legends) == 1
+        assert not fig_bench.legends
         assert fig_bench.axes[0].get_title(loc="left") == "SotM34 · Hourly"
         assert fig_bench.axes[1].get_title(loc="left") == "Threatglass · Daily"
     finally:

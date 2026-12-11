@@ -64,6 +64,7 @@ from smart_network_sensor.parsers import (
     resolve_data_path,
 )
 from smart_network_sensor.plotting import (
+    ThemeName,
     apply_plot_style,
     plot_anomalies,
     plot_conformal_pvalues,
@@ -71,6 +72,7 @@ from smart_network_sensor.plotting import (
     plot_forecast_benchmark,
     plot_quantile_fan,
     plot_sid_timeseries,
+    plot_theme,
     plot_training_history,
 )
 from smart_network_sensor.reporting import (
@@ -132,6 +134,7 @@ __all__ = [
     "RiskWeights",
     "SupervisedSplit",
     "TableAlign",
+    "ThemeName",
     "TrainingConfig",
     "TrainingResult",
     "aggregate_by_sid",
@@ -164,6 +167,7 @@ __all__ = [
     "plot_forecast_benchmark",
     "plot_quantile_fan",
     "plot_sid_timeseries",
+    "plot_theme",
     "plot_training_history",
     "predict_forecaster",
     "predict_quantile_forecaster",
