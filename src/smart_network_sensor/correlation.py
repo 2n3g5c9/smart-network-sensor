@@ -1,6 +1,5 @@
 """Multi-scale Risk-Based Alerting (RBA) and Time-Cosine episode correlation."""
 
-import html
 import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -14,6 +13,7 @@ import polars as pl
 from smart_network_sensor.anomalies import (
     AnomalyWindow,
     _is_missing,
+    _render_kv_summary_html,
     _summarize_hosts_and_ports,
     _validate_frequency,
     _validate_positive_int,
@@ -172,17 +172,10 @@ class EpisodeSummary:
         return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
 
     def _repr_html_(self) -> str:
-        frame = self.to_frame()
-        body = "".join(
-            f"<tr><th style='text-align:left;padding:4px 10px'>{html.escape(str(metric))}</th>"
-            f"<td style='text-align:left;padding:4px 10px'>{html.escape(str(value))}</td></tr>"
-            for metric, value in frame.iter_rows()
-        )
-        return (
-            "<table style='border-collapse:collapse'>"
-            "<thead><tr><th style='text-align:left;padding:4px 10px'>Metric</th>"
-            "<th style='text-align:left;padding:4px 10px'>Value</th></tr></thead>"
-            f"<tbody>{body}</tbody></table>"
+        return _render_kv_summary_html(
+            self.to_frame(),
+            title="Test-Horizon SOC Scorecard",
+            subtitle="Correlated episode compression, Priority-1 recall, and top involved hosts",
         )
 
 

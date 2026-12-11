@@ -50,6 +50,55 @@ class AnomalyWindow:
     end: datetime
 
 
+_SUMMARY_FONT_STACK: Final[str] = (
+    "-apple-system,BlinkMacSystemFont,'SF Pro Text','Inter','Segoe UI',Helvetica,Arial,sans-serif"
+)
+
+
+def _render_kv_summary_html(
+    frame: pl.DataFrame,
+    *,
+    title: str,
+    subtitle: str | None = None,
+) -> str:
+    """Render a two-column Metric/Value Polars frame as a crisp editorial HTML table."""
+    title_html = (
+        f"<div style='font-size:14px;font-weight:700;color:#0F172A;line-height:1.3;"
+        f"margin-bottom:2px'>{html.escape(title)}</div>"
+    )
+    subtitle_html = (
+        f"<div style='font-size:12px;color:#64748B;line-height:1.35;margin-bottom:8px'>"
+        f"{html.escape(subtitle)}</div>"
+        if subtitle
+        else ""
+    )
+    rows_html: list[str] = []
+    for idx, (metric, value) in enumerate(frame.iter_rows()):
+        row_bg = "#F8FAFC" if idx % 2 == 1 else "#FFFFFF"
+        rows_html.append(
+            f"<tr style='background:{row_bg};border-bottom:1px solid #EEF2F6'>"
+            f"<th align='left' style='text-align:left;padding:7px 14px 7px 10px;"
+            f"font-weight:600;color:#334155;white-space:nowrap'>"
+            f"{html.escape(str(metric))}</th>"
+            f"<td align='left' style='text-align:left;padding:7px 10px;color:#0F172A;"
+            f"white-space:normal;word-break:break-word'>"
+            f"{html.escape(str(value))}</td></tr>"
+        )
+    return (
+        f"<div style='margin:8px 0 14px 0;font-family:{_SUMMARY_FONT_STACK};"
+        f"color:#0F172A;max-width:100%;overflow-x:auto'>"
+        f"{title_html}{subtitle_html}"
+        "<table style='border-collapse:collapse;min-width:460px;font-size:12.5px;"
+        "line-height:1.45;font-variant-numeric:tabular-nums'>"
+        "<thead><tr style='background:#F8FAFC;border-bottom:2px solid #CBD5E1'>"
+        "<th align='left' style='text-align:left;padding:7px 14px 7px 10px;"
+        "font-size:11.5px;font-weight:600;color:#475569'>Metric</th>"
+        "<th align='left' style='text-align:left;padding:7px 10px;"
+        "font-size:11.5px;font-weight:600;color:#475569'>Value</th>"
+        f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table></div>"
+    )
+
+
 @dataclass(frozen=True)
 class AlertSummary:
     """High-level compression and host statistics derived from meta-alerts."""
@@ -82,17 +131,10 @@ class AlertSummary:
         return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
 
     def _repr_html_(self) -> str:
-        frame = self.to_frame()
-        body = "".join(
-            f"<tr><th style='text-align:left;padding:4px 10px'>{html.escape(str(metric))}</th>"
-            f"<td style='text-align:left;padding:4px 10px'>{html.escape(str(value))}</td></tr>"
-            for metric, value in frame.iter_rows()
-        )
-        return (
-            "<table style='border-collapse:collapse'>"
-            "<thead><tr><th style='text-align:left;padding:4px 10px'>Metric</th>"
-            "<th style='text-align:left;padding:4px 10px'>Value</th></tr></thead>"
-            f"<tbody>{body}</tbody></table>"
+        return _render_kv_summary_html(
+            self.to_frame(),
+            title="Meta-Alert Summary",
+            subtitle="Test-horizon alert compression and top involved hosts",
         )
 
 

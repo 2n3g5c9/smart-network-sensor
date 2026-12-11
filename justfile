@@ -53,6 +53,12 @@ execute-all:
     uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=600 notebooks/*.ipynb
     uv run --locked jupytext --sync notebooks/*.py
 
+# Export clean code-free HTML reports for all notebooks into build/reports/
+[group('notebooks')]
+report:
+    mkdir -p build/reports
+    uv run --locked jupyter nbconvert --to html --no-input --output-dir build/reports notebooks/*.ipynb
+
 # Lint Python code and Jupytext notebook scripts with Ruff
 [group('quality')]
 lint:
