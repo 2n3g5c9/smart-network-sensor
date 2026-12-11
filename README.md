@@ -31,7 +31,11 @@
 NIDS sensors generate large volumes of alerts (mostly false positives) that obscure real incidents. This repository analyzes three public captures (`SotM34`, `Threatglass`, and `USMA CDX`), achieving 98.7–99.6% alert-to-episode compression, 0.84–0.98 bypass-free Priority-1 AUROC, and 100.0% Priority-1 recall via causal signature selection, outage-masked Huber-quantile forecasting with online ACI-CQR calibration, exact pooled conformal detection with direct e-values and sequential CUSUM, periodicity- and fan-aware Risk-Based Alerting, and GraphWeaver hub-guarded MITRE ATT&CK episode correlation.
 
 <div align="center">
-  <img width="650" src="./img/example.png" alt="smart-network-sensor example">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./img/example-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./img/example-light.png">
+    <img width="760" src="./img/example-light.png" alt="Correlated attack episodes and escalation breakdown on SotM34">
+  </picture>
 </div>
 
 ## 🏁 Getting started
