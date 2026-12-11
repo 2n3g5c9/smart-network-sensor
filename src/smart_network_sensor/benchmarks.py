@@ -51,7 +51,6 @@ from smart_network_sensor.timeseries import (
 class CaptureSpec:
     """Pipeline configuration for one of the bundled NIDS captures."""
 
-    key: str
     name: str
     parser: Callable[[Path], pl.DataFrame]
     data_rel: str
@@ -116,7 +115,6 @@ DEFAULT_LSTM_CONFIG: Final[TrainingConfig] = TrainingConfig(
 
 CAPTURE_PRESETS: Final[dict[str, CaptureSpec]] = {
     "sotm34": CaptureSpec(
-        key="sotm34",
         name="SotM34",
         parser=parse_sotm34,
         data_rel="data/sotm34",
@@ -139,7 +137,6 @@ CAPTURE_PRESETS: Final[dict[str, CaptureSpec]] = {
         ),
     ),
     "threatglass": CaptureSpec(
-        key="threatglass",
         name="Threatglass",
         parser=parse_threatglass,
         data_rel="data/threatglass_samples",
@@ -159,7 +156,6 @@ CAPTURE_PRESETS: Final[dict[str, CaptureSpec]] = {
         ),
     ),
     "usma_cdx": CaptureSpec(
-        key="usma_cdx",
         name="USMA CDX",
         parser=parse_usma_cdx,
         data_rel="data/data_capture_from_NSA",
