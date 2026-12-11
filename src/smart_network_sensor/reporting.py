@@ -3,13 +3,14 @@
 import html
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal
 
 import numpy as np
 import polars as pl
 from numpy.typing import NDArray
+from sklearn.metrics import average_precision_score, roc_auc_score
 
 from smart_network_sensor._validation import (
     Frequency,
@@ -19,10 +20,16 @@ from smart_network_sensor._validation import (
 )
 from smart_network_sensor.anomalies import AnomalyWindow
 from smart_network_sensor.conformal import ConformalConfig, ConformalResult
-from smart_network_sensor.correlation import _compute_escalation_masks
+from smart_network_sensor.correlation import (
+    RiskWeights,
+    _compute_escalation_masks,
+    detect_infrastructure_hubs,
+    score_alert_risk,
+)
 from smart_network_sensor.model import (
     QuantileForecast,
     QuantileForecaster,
+    calibrate_quantile_aci,
     compute_rmse,
     predict_quantile_forecaster,
 )
@@ -252,6 +259,7 @@ class QuantileSplitEvaluation:
     quantile_calibration: pl.DataFrame
     test_rmse: float
     test_mae: float
+    calibrated_forecast: QuantileForecast | None = None
 
 
 def _format_duration(delta: timedelta) -> str:
@@ -501,10 +509,18 @@ def evaluate_quantile_split(
 
     val_forecast: QuantileForecast | None = None
     val_actual: pl.DataFrame | None = None
+    calibrated_forecast: QuantileForecast | None = None
     if split.val_x is not None and split.val_y is not None and split.val_index is not None:
         val_forecast = predict_quantile_forecaster(model, split.val_x).inverse_transform(scaler)
         val_true = scaler.inverse_transform(split.val_y)
         val_actual = with_date_column(split.val_index, val_true, sid_list)
+        calibrated_forecast = calibrate_quantile_aci(
+            val_true,
+            val_forecast,
+            y_true,
+            q_test,
+            scaler=scaler,
+        )
 
     test_actual = with_date_column(split.test_index, y_true, sid_list)
     test_median = with_date_column(split.test_index, q_test.median, sid_list)
@@ -540,20 +556,29 @@ def evaluate_quantile_split(
         )
     baselines = pl.DataFrame(baseline_rows)
 
+    nz_mask = y_true > 0.0
+    has_nz = bool(nz_mask.any())
     cal_rows: list[dict[str, Any]] = []
     for level in q_test.levels:
         q_pred = q_test.level(level)
         emp_cov = 100.0 * float(np.mean(y_true <= q_pred + 1e-9))
-        nom_cov = 100.0 * level
-        cal_rows.append(
-            {
-                "Quantile": f"q{round(level * 100):02d}",
-                "Nominal (%)": round(nom_cov, 1),
-                "Empirical (%)": round(emp_cov, 2),
-                "Gap (pp)": round(emp_cov - nom_cov, 2),
-                "Pinball Loss": round(_pinball_loss(y_true, q_pred, level), 4),
-            }
+        nz_cov = (
+            100.0 * float(np.mean(y_true[nz_mask] <= q_pred[nz_mask] + 1e-9)) if has_nz else emp_cov
         )
+        nom_cov = 100.0 * level
+        row_dict: dict[str, Any] = {
+            "Quantile": f"q{round(level * 100):02d}",
+            "Nominal (%)": round(nom_cov, 1),
+            "Empirical (%)": round(emp_cov, 2),
+            "Non-Zero (%)": round(nz_cov, 2),
+            "Gap (pp)": round(emp_cov - nom_cov, 2),
+            "Pinball Loss": round(_pinball_loss(y_true, q_pred, level), 4),
+        }
+        if calibrated_forecast is not None:
+            q_cal = calibrated_forecast.level(level)
+            cal_cov = 100.0 * float(np.mean(y_true <= q_cal + 1e-9))
+            row_dict["ACI-CQR (%)"] = round(cal_cov, 2)
+        cal_rows.append(row_dict)
     quantile_calibration = pl.DataFrame(cal_rows)
 
     return QuantileSplitEvaluation(
@@ -566,6 +591,7 @@ def evaluate_quantile_split(
         quantile_calibration=quantile_calibration,
         test_rmse=compute_rmse(y_true, q_test.median),
         test_mae=float(np.mean(np.abs(y_true - q_test.median))),
+        calibrated_forecast=calibrated_forecast,
     )
 
 
@@ -586,13 +612,14 @@ def summarize_conformal(
     rows: list[tuple[str, str]] = [
         (
             "Settings",
-            f"alpha={config.alpha:g}, combination={config.combination}, "
-            f"fdr_control={config.fdr_control}, decay={config.decay:g}",
+            f"mode={config.calibration_mode}, alpha={config.alpha:g}, "
+            f"combination={config.combination}, fdr_control={config.fdr_control}, "
+            f"decay={config.decay:g}",
         ),
         ("Validation calibration buckets", f"{n_cal:,}"),
     ]
 
-    eff_m = n_cal
+    eff_m = float(n_cal)
     if config.regime_aware and freq == "h" and cal_dates is not None and n_cal > 0:
         hours = cal_dates.dt.hour()
         active_n = int(((hours >= 8) & (hours < 20)).sum())
@@ -611,22 +638,38 @@ def summarize_conformal(
             )
         )
         if active_ok and quiet_ok:
-            eff_m = min(active_n, quiet_n)
+            eff_m = float(min(active_n, quiet_n))
     else:
         mode = "disabled (pooled)" if not config.regime_aware else f"pooled (freq={freq!r})"
         rows.append(("Diurnal regime calibration", mode))
 
-    if eff_m > 0:
-        min_rank_p = 1.0 / (eff_m + 1.0)
-        tail_note = (
-            "discrete rank + tail"
-            if min_rank_p <= config.alpha
-            else "tail extrapolation needed for p <= alpha"
+    resolved_eff_m = (
+        result.min_effective_calibration if result.min_effective_calibration > 0.0 else eff_m
+    )
+    if resolved_eff_m > 0.0:
+        min_rank_p = 1.0 / (resolved_eff_m + 1.0)
+        bh_target = (
+            config.alpha / float(max(1, n_sids)) if config.fdr_control == "bh" else config.alpha
         )
+        if config.calibration_mode == "pooled":
+            tail_note = (
+                f"exact ranks, m_eff={resolved_eff_m:,.0f}"
+                if min_rank_p <= bh_target
+                else (
+                    f"exact ranks, m_eff={resolved_eff_m:,.0f}; "
+                    f"needs >= {math.ceil(1.0 / config.alpha)} cal buckets/regime for BH"
+                )
+            )
+        else:
+            tail_note = (
+                "discrete rank + tail"
+                if min_rank_p <= bh_target
+                else "tail extrapolation needed for p <= target"
+            )
         rows.append(
             (
                 "Initial rank p-value floor 1/(m+1)",
-                f"{min_rank_p:.4f} vs alpha={config.alpha:g} ({tail_note})",
+                f"{min_rank_p:.5f} vs target={bh_target:.5f} ({tail_note})",
             )
         )
 
@@ -643,6 +686,7 @@ def summarize_conformal(
     if n_test > 0 and n_sids > 0:
         dates = result.sid_p_values["Date"].to_list()
         any_flagged = np.zeros(n_test, dtype=bool)
+        total_flagged_cells = 0
         sid_bucket_counts: list[tuple[int, str]] = []
         for sid, windows in result.anomalies.items():
             sid_hits = 0
@@ -650,10 +694,25 @@ def summarize_conformal(
                 if any(w.start <= ts < w.end for w in windows):
                     any_flagged[idx] = True
                     sid_hits += 1
+            total_flagged_cells += sid_hits
             sid_bucket_counts.append((sid_hits, sid))
 
         any_count = int(any_flagged.sum())
         global_count = int((result.global_p_values <= config.alpha).sum())
+        e_thresh = 1.0 / config.alpha
+        global_e_hits = int((result.global_e_values >= e_thresh).sum())
+        cusum_hits = int((result.cusum_e_values >= e_thresh).sum())
+        max_e_raw = result.global_e_values.max() if not result.global_e_values.is_empty() else None
+        max_e = float(max_e_raw) if isinstance(max_e_raw, int | float) else 1.0
+        max_c_raw = result.cusum_e_values.max() if not result.cusum_e_values.is_empty() else None
+        max_cusum = float(max_c_raw) if isinstance(max_c_raw, int | float) else 1.0
+
+        rows.append(
+            (
+                "Extrapolated flags",
+                f"{result.extrapolated_flag_count:,} / {total_flagged_cells:,} flagged cells",
+            )
+        )
         rows.append(
             (
                 "Test buckets with >=1 SID anomaly",
@@ -664,6 +723,18 @@ def summarize_conformal(
             (
                 f"Sensor-wide {config.combination} p <= alpha",
                 f"{global_count:,} / {n_test:,} ({100.0 * global_count / n_test:.1f}%)",
+            )
+        )
+        rows.append(
+            (
+                f"Direct conformal E-value >= {e_thresh:g}",
+                f"{global_e_hits:,} / {n_test:,} (peak E = {max_e:.2f})",
+            )
+        )
+        rows.append(
+            (
+                f"Conformal CUSUM e-detector >= {e_thresh:g}",
+                f"{cusum_hits:,} / {n_test:,} (peak M = {max_cusum:,.2f})",
             )
         )
 
@@ -814,6 +885,96 @@ def summarize_split(
     return pl.DataFrame(rows, schema=schema)
 
 
+def summarize_risk_quality(
+    alerts: pl.DataFrame,
+    *,
+    risk_scores: pl.Series,
+    sid_p_values: pl.DataFrame | None = None,
+    freq: Frequency = "h",
+    test_start: datetime | None = None,
+    risk_threshold: float = 0.52,
+    weights: RiskWeights | None = None,
+) -> pl.DataFrame:
+    """Evaluate RBA ranking quality without the Priority-1 floor (AUROC, AUPRC, hubs).
+
+    Measures continuous risk scoring without the deterministic Priority-1 bypass
+    (Arp et al., USENIX Security 2022; Uetz et al., CATS 2026) and lists
+    infrastructure hubs excluded from episode linking.
+    """
+    if alerts.is_empty():
+        return pl.DataFrame(schema={"Metric": pl.String(), "Value": pl.String()})
+
+    resolved_weights = RiskWeights() if weights is None else weights
+    behav_scores = score_alert_risk(
+        alerts,
+        sid_p_values=sid_p_values,
+        freq=freq,
+        weights=replace(resolved_weights, rule_level=0.0),
+    )
+
+    work = alerts.with_columns(
+        risk_scores.cast(pl.Float64).alias("_risk"),
+        behav_scores.cast(pl.Float64).alias("_behav"),
+    )
+    if test_start is not None:
+        work = work.filter(pl.col("Date") >= test_start)
+    if work.is_empty():
+        return pl.DataFrame(schema={"Metric": pl.String(), "Value": pl.String()})
+
+    p1_mask = np.asarray(
+        (work["Priority"].cast(pl.String) == "1").fill_null(False).to_numpy(), dtype=bool
+    )
+    r_vals = np.asarray(work["_risk"].to_numpy(), dtype=np.float64)
+    b_vals = np.asarray(work["_behav"].to_numpy(), dtype=np.float64)
+
+    n_total = len(p1_mask)
+    n_p1 = int(p1_mask.sum())
+    n_non_p1 = n_total - n_p1
+    rows: list[tuple[str, str]] = [
+        ("Test Priority-1 prevalence", f"{n_p1:,} / {n_total:,} ({100.0 * n_p1 / n_total:.1f}%)"),
+    ]
+
+    if n_p1 > 0 and n_non_p1 > 0:
+        full_auroc = float(roc_auc_score(p1_mask, r_vals))
+        full_auprc = float(average_precision_score(p1_mask, r_vals))
+        behav_auroc = float(roc_auc_score(p1_mask, b_vals))
+        p1_risk_only = 100.0 * float((r_vals[p1_mask] >= risk_threshold).mean())
+        non_p1_esc = 100.0 * float((r_vals[~p1_mask] >= risk_threshold).mean())
+
+        k20 = max(1, round(0.20 * n_total))
+        top20_idx = np.argsort(-r_vals, kind="mergesort")[:k20]
+        top20_rec = 100.0 * float(p1_mask[top20_idx].sum()) / float(n_p1)
+        top20_prec = 100.0 * float(p1_mask[top20_idx].mean())
+
+        rows.extend(
+            [
+                ("RBA AUROC / AUPRC (no P1 floor)", f"{full_auroc:.4f} / {full_auprc:.4f}"),
+                ("Behavioral-only AUROC (rule_level=0)", f"{behav_auroc:.4f}"),
+                (
+                    f"Risk-only escalation (risk >= {risk_threshold:.2f})",
+                    f"{p1_risk_only:.1f}% P1 recall vs. {non_p1_esc:.1f}% non-P1 escalation",
+                ),
+                (
+                    "Top-20% risk queue (threshold-free)",
+                    f"{top20_rec:.1f}% P1 recall, {top20_prec:.1f}% P1 precision",
+                ),
+            ]
+        )
+    else:
+        rows.append(("RBA AUROC / AUPRC (no P1 floor)", "N/A (single priority class in test)"))
+
+    hubs = sorted(detect_infrastructure_hubs(alerts, before=test_start))
+    if hubs:
+        preview = ", ".join(hubs[:5])
+        suffix = f" (+{len(hubs) - 5} more)" if len(hubs) > 5 else ""
+        hub_txt = f"{len(hubs)} auto-excluded ({preview}{suffix})"
+    else:
+        hub_txt = "0 (multicast/broadcast IPs still excluded)"
+    rows.append(("Excluded infrastructure hubs", hub_txt))
+
+    return pl.DataFrame(rows, schema=["Metric", "Value"], orient="row")
+
+
 def format_episodes_table(
     episodes: pl.DataFrame,
     *,
@@ -830,13 +991,23 @@ def format_episodes_table(
         "P1 Alerts": pl.Int64(),
         "Max Risk": pl.Float64(),
         "Min Priority": pl.String(),
-        "Sources": pl.Int64(),
-        "Targets": pl.Int64(),
+        "Hosts": pl.Int64(),
         "SIDs": pl.Int64(),
+        "Kill Chain": pl.String(),
         "Top Descriptions": pl.String(),
     }
     if episodes.is_empty():
         return pl.DataFrame(schema=schema)
+
+    short_tactic: dict[str, str] = {
+        "Reconnaissance": "Recon",
+        "Initial Access": "Init Access",
+        "Execution": "Execution",
+        "Privilege Escalation": "Priv Esc",
+        "Lateral Movement": "Lateral",
+        "Command & Control": "C2",
+        "Exfiltration / Impact": "Exfil/Impact",
+    }
 
     rows: list[dict[str, Any]] = []
     for row in episodes.head(top_n).iter_rows(named=True):
@@ -852,6 +1023,25 @@ def format_episodes_table(
         desc_text = " | ".join(str(d) for d in descs[:max_descriptions])
         if len(descs) > max_descriptions:
             desc_text = f"{desc_text} (+{len(descs) - max_descriptions} more)"
+
+        tactics = row.get("tactics") or []
+        if tactics:
+            seen_t: list[str] = []
+            for t in tactics:
+                short = short_tactic.get(str(t), str(t))
+                if not seen_t or seen_t[-1] != short:
+                    seen_t.append(short)
+            kc_text = " -> ".join(seen_t[:3])
+            if len(seen_t) > 3:
+                kc_text = f"{kc_text} (+{len(seen_t) - 3})"
+        else:
+            kc_text = "-"
+
+        if "host_count" in row and row["host_count"] is not None:
+            hosts_n = int(row["host_count"])
+        else:
+            hosts_n = len(set(row.get("IPsrc") or []) | set(row.get("IPdst") or []))
+
         rows.append(
             {
                 "Start Time": start_str,
@@ -860,9 +1050,9 @@ def format_episodes_table(
                 "P1 Alerts": int(row["priority1_count"]),
                 "Max Risk": round(float(row["max_risk"]), 3),
                 "Min Priority": str(row["min_priority"]),
-                "Sources": len(row.get("IPsrc") or []),
-                "Targets": len(row.get("IPdst") or []),
+                "Hosts": hosts_n,
                 "SIDs": len(set(row.get("sid_sequence") or [])),
+                "Kill Chain": kc_text,
                 "Top Descriptions": desc_text or "-",
             }
         )

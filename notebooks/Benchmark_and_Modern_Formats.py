@@ -55,7 +55,7 @@ runs = benchmarks.fit_capture_runs(SPECS, lstm_config=benchmarks.DEFAULT_LSTM_CO
 forecast_bench = benchmarks.summarize_forecast_benchmark(runs)
 reporting.render_table(
     forecast_bench,
-    title="Cross-Capture Forecasting Benchmark",
+    title="Forecasting & ACI-CQR Benchmark",
     subtitle="Lower RMSE is better",
     formats={
         "Quantile RMSE": "{:.3f}",
@@ -64,6 +64,7 @@ reporting.render_table(
         "Train Median RMSE": "{:.3f}",
         "Skill vs. LSTM (%)": "{:+.1f}%",
         "q99 Coverage (%)": "{:.2f}%",
+        "ACI-CQR q99 (%)": "{:.2f}%",
     },
 )
 
@@ -76,7 +77,7 @@ plt.show()
 
 # %% [markdown]
 # ## 2. Detection and correlation comparison
-# Compare legacy 3-sigma detection (`detect_anomalies` + `aggregate_meta_alerts`) against conformal calibration (unadjusted vs. BH-FDR) + Time-Cosine episode correlation on the exact same fitted forecast runs.
+# Compare the original 3-sigma meta-alert pipeline (`detect_anomalies` + `aggregate_meta_alerts`) against per-SID conformal calibration (which relies on exponential tail extrapolation and unguarded correlation) and pooled conformal + hub-filtered Time-Cosine correlation on the same fitted models.
 #
 # ### Ablation results
 
@@ -84,13 +85,15 @@ plt.show()
 correlation_bench = benchmarks.evaluate_correlation_ablation(runs)
 reporting.render_table(
     correlation_bench,
-    title="Detection & Correlation Ablation",
-    subtitle="Highlighted rows show the BH-FDR conformal + Time-Cosine configuration",
+    title="Detection & Correlation Comparison",
+    subtitle="Highlighted rows: pooled conformal (0 extrapolated flags) with hub filtering",
     highlight_rows=[2, 5, 8],
     formats={
+        "Risk AUROC": "{:.4f}",
         "Compression (%)": "{:.2f}%",
         "Priority-1 Recall (%)": "{:.2f}%",
     },
+    wrap_columns={"Pipeline"},
 )
 
 # %% [markdown]
@@ -120,7 +123,7 @@ reporting.render_table(
 
 # %% [markdown]
 # ### Correlated multi-sensor episodes
-# Both simultaneous attacks share timestamps (`10:01-10:05`) yet stay separated into **2 distinct episodes** because their host graphs are disjoint, while the recon → RCE → SMB lateral pivot chains through the compromised internal pivot host `10.10.1.20`.
+# Both attacks happen in the same 3-minute window (`10:02-10:05`), but stay in two separate episodes (`Execution -> Lateral` through `10.10.1.20` and `Execution -> Exfil/Impact` on `172.16.4.80`) because they share no hosts.
 
 # %%
 modern_risk = correlation.score_alert_risk(combined_modern, freq="h")
@@ -134,11 +137,10 @@ modern_episodes = correlation.correlate_episodes(
 )
 reporting.render_table(
     reporting.format_episodes_table(modern_episodes, top_n=5, max_descriptions=3),
-    title="Correlated Multi-Sensor Attack Episodes",
-    subtitle="Disjoint source/target graphs remain separated despite overlapping timestamps",
+    title="Correlated Multi-Sensor Episodes",
     badge_columns={"Min Priority": reporting.PRIORITY_BADGE_STYLES},
     formats={"Max Risk": "{:.3f}", "Min Priority": reporting.format_priority_badge},
-    wrap_columns={"Top Descriptions"},
+    wrap_columns={"Kill Chain", "Top Descriptions"},
 )
 
 # %% [markdown]
@@ -149,7 +151,7 @@ correlation.summarize_episodes(combined_modern, modern_episodes, test_start=base
 
 # %% [markdown]
 # ## 4. Notes
-# - `QuantileForecaster` beats persistence, constant baselines, and the 1-lag `LSTMForecaster` across all three captures, with the largest margin on `USMA CDX` (`-69.3%` RMSE vs. LSTM).
-# - The 3-sigma meta-alert pipeline drops `12.1%` of Priority-1 alerts on `SotM34` and `35.7%` on `Threatglass` when exploits occur outside top-K spikes. Keeping the Priority-1 floor preserves `100%` P1 recall with `98.7%-99.94%` alert compression.
-# - Across 50-100 SIDs, Benjamini-Hochberg cuts noisy SID flags (from `57` to `6` on Threatglass and `33` to `24` on SotM34).
+# - Masking `>=24h` outages gives `5.553` test RMSE on SotM34 (+21.4% over persistence) with `98.95%` raw `q99` coverage, and online ACI-CQR (Gibbs & Candès, JMLR 2024) keeps `q99` test coverage between `98.97%` and `99.88%` across all three captures.
+# - Per-SID conformal calibration runs out of finite-sample resolution on short validation splits, pushing all BH rejections onto exponential tail extrapolation (`15/15` on SotM34, `7/7` on Threatglass, `1/1` on USMA CDX). Pooling across channels removes extrapolated flags (`0` across all three captures) while adding conformal e-values and CUSUM (Vovk et al., 2024).
+# - Adding periodicity damping (Uetz et al., CATS 2026), multicast/broadcast damping (Yang et al., USENIX Security 2024), and directed peer fan-in/fan-out gives `0.84-0.98` Priority-1 AUROC without the P1 floor. Excluding shared DNS/UPnP hubs and capping episode spans lowers Threatglass max episode hosts from 174 to 79, with `98.65-99.59%` compression and `100%` Priority-1 recall overall.
 # - Suricata EVE and Snort 3 `alert_json` logs parse into the same `ALERT_COLUMNS` schema and run through the same risk-scoring and correlation functions.

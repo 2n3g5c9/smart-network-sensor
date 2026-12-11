@@ -109,6 +109,8 @@ scaler, split = timeseries.prepare_forecast_split(
     lookback=SPEC.lookback,
     train_ratio=SPEC.train_ratio,
     val_ratio=SPEC.val_ratio,
+    mask_outages=SPEC.mask_outages,
+    min_outage_buckets=SPEC.min_outage_buckets,
 )
 split_dates = [
     *([("Val", split.val_index[0])] if split.val_index is not None else []),
@@ -149,6 +151,7 @@ train_res = model.train_quantile_forecaster(
     split.train_y,
     val_x=split.val_x,
     val_y=split.val_y,
+    sample_weights=split.train_weights,
     config=SPEC.forecast_config,
 )
 plotting.plot_training_history(train_res, mark_best=True)
@@ -172,19 +175,20 @@ reporting.render_table(
 )
 
 # %% [markdown]
-# ### Tail coverage calibration
-# As with SotM34, sparse hourly buckets cause `q50` empirical coverage to exceed 50% when zeros match; `q90` and `q99` track upper-tail bursts accurately (`99.76%` at `q99`).
+# ### Quantile coverage
+# Because `98.4%` of hourly test cells are zero, overall `q50` coverage is `98.92%`. Checking **Non-Zero (%)** shows active-bucket coverage (`85.0%` at raw `q99`), while online ACI-CQR puts overall `q99` coverage at `99.88%`.
 
 # %%
 reporting.render_table(
     eval_res.quantile_calibration,
-    title="Empirical Quantile Coverage on Test Horizon",
-    subtitle="Upper-tail intervals cover the 09:00 red-team spike after onset",
+    title="Test Quantile Coverage (Raw and ACI-CQR)",
     formats={
         "Nominal (%)": "{:.1f}%",
         "Empirical (%)": "{:.2f}%",
+        "Non-Zero (%)": "{:.2f}%",
         "Gap (pp)": "{:+.2f}",
         "Pinball Loss": "{:.4f}",
+        "ACI-CQR (%)": "{:.2f}%",
     },
 )
 
@@ -194,7 +198,7 @@ reporting.render_table(
 # %%
 plotting.plot_quantile_fan(
     eval_res.test_actual,
-    eval_res.test_forecast,
+    eval_res.calibrated_forecast or eval_res.test_forecast,
     top_k=4,
     sid_labels=sid_labels,
     ylabel=ylabel,
@@ -202,8 +206,8 @@ plotting.plot_quantile_fan(
 plt.show()
 
 # %% [markdown]
-# ## 4. Regime-aware conformal anomaly detection
-# Calibrate causal upper-tail conformal p-values across both active daytime (`11` hours) and quiet nighttime (`9` hours) validation buffers, with anomaly-gated online updates and BH-FDR multiplicity control.
+# ## 4. Conformal anomaly detection
+# Pool nonconformity scores across all 100 channels within daytime (`11h`) and nighttime (`9h`) validation buffers. Exact finite-sample pooled BH across $K$ SIDs needs $m_{\text{regime}} \ge 1/\alpha = 50$ calibration buckets so $1 / (m_{\text{regime}} \cdot K + 1) \le \alpha / K$. With a 20-hour validation split (`m_eff ≈ 865`, floor `0.00115 > 0.00020`) that also contains earlier exercise traffic, pooled conformal does not flag any SID without tail extrapolation, leaving detection to alert-level risk scoring in Section 5.
 #
 # ### Conformal summary
 
@@ -224,8 +228,7 @@ reporting.render_table(
         cal_dates=split.val_index,
         alerts=snort_df,
     ),
-    title="Conformal Calibration & Detection Summary",
-    subtitle="Both diurnal buffers exceed min_regime_samples=8 on the 20-hour validation horizon",
+    title="Conformal Calibration & CUSUM Summary",
     key_column="Metric",
     wrap_columns={"Value"},
 )
@@ -261,10 +264,9 @@ plt.show()
 
 # %% [markdown]
 # ## 5. Risk scoring and episode correlation
-# Score all raw alerts over the exact test horizon and correlate escalated alerts into attack episodes via Time-Cosine graphs.
+# Periodicity and multicast damping suppress the 1,607 periodic 29.6-second PIM router hellos (`224.0.0.13`, `CV=0.01`), while directed peer fan-in scores the 189-source ClamAV SMTP wave (`SID 12592`) above the risk threshold even without the Priority-1 floor. Time-Cosine correlation then groups the morning activity into separate attack waves.
 #
-# ### Episodes and escalation breakdown
-# Across the 25-hour test horizon, the 3-hour morning assault wave (`09:38 → 12:34`) separates from the earlier single-alert probe at `09:19`.
+# ### Risk ranking without P1 floor
 
 # %%
 test_start = split.test_index[0]
@@ -273,6 +275,24 @@ risk_scores = correlation.score_alert_risk(
     sid_p_values=conformal_res.sid_p_values,
     freq=frequency,
 )
+reporting.render_table(
+    reporting.summarize_risk_quality(
+        snort_df,
+        risk_scores=risk_scores,
+        sid_p_values=conformal_res.sid_p_values,
+        freq=frequency,
+        test_start=test_start,
+        risk_threshold=SPEC.risk_threshold,
+    ),
+    title="RBA Ranking Quality (No P1 Floor)",
+    key_column="Metric",
+    wrap_columns={"Value"},
+)
+
+# %% [markdown]
+# ### Episodes and escalation breakdown
+
+# %%
 escalation = reporting.summarize_escalation(
     snort_df,
     risk_scores=risk_scores,
@@ -298,16 +318,15 @@ plotting.plot_episodes_overview(
 plt.show()
 
 # %% [markdown]
-# ### Priority-ranked attack episodes
+# ### Top correlated episodes
 
 # %%
 reporting.render_table(
     reporting.format_episodes_table(episodes, top_n=10),
-    title="Correlated Attack Episodes",
-    subtitle="All 481 Priority-1 test alerts collapse into 2 separate incidents",
+    title="Correlated Episodes",
     badge_columns={"Min Priority": reporting.PRIORITY_BADGE_STYLES},
     formats={"Max Risk": "{:.3f}", "Min Priority": reporting.format_priority_badge},
-    wrap_columns={"Top Descriptions"},
+    wrap_columns={"Kill Chain", "Top Descriptions"},
 )
 
 # %% [markdown]
@@ -319,6 +338,6 @@ summary
 
 # %% [markdown]
 # ## 6. Notes
-# - Using a `25%` validation split (`20` hours: `11` daytime, `9` nighttime) keeps both regime buffers above `min_regime_samples=8`, though small `m` still relies on exponential tail extrapolation to reach `p <= 0.02`.
-# - With train-only SID selection and a 20-hour validation split, `QuantileForecaster` beats persistence `y(t-1)` on both RMSE (`1.442` vs. `1.565`, `+7.9%` skill) and MAE (`0.510` vs. `0.556`).
-# - Across `3,539` test alerts, correlation groups the morning activity (`2009-11-11 09:38` to `12:34`) into 1 main Priority-1 episode (`480/481` P1 alerts across ClamAV SMTP, IIS Unicode probes, and `WEB-PHP admin.php` against the two Blue Team servers, plus 1 early probe at `09:19`), giving `99.94%` compression (`2` episodes) and `100%` Priority-1 recall. The steady PIM multicast traffic after `16:00` (~122/hr) is absorbed by the per-window mean centering after onset.
+# - With only 20 validation hours (11 daytime, 9 nighttime), the pooled BH rank floor $1/(m_{\text{regime}} \cdot K + 1) \le \alpha/K$ requires $m_{\text{regime}} \ge 1/\alpha = 50$ buckets per regime, so finite-sample pooled conformal abstains (`0` flags) rather than extrapolating tail p-values.
+# - In the 25-hour test split, `45.4%` of alerts (`1,607 / 3,539`) are periodic 29.55-second PIM multicast hellos (`224.0.0.13`, `CV=0.01`), while `91%` of Priority-1 alerts (`438`) are single-SID distributed ClamAV SMTP alerts (`189` sources targeting `7.204.241.161`). Periodicity and multicast damping drop PIM scores to `~0.07`, while peer fan-in brings RBA to `0.8709` AUROC, `0.5094` AUPRC, and `90.0%` risk-only P1 recall without the P1 floor.
+# - Time-Cosine correlation compresses 3,539 test alerts into 18 episodes (`99.49%` reduction, 9 multi-stage `Recon -> Execution` waves, `100%` P1 recall) covering `WEB-PHP admin.php`, Poison Null Byte, SQLi, IIS `cmd.exe`, and ClamAV SMTP alerts.

@@ -37,6 +37,53 @@ class SupervisedSplit:
     val_x: NDArray[np.float64] | None = None
     val_y: NDArray[np.float64] | None = None
     val_index: pl.Series | None = None
+    train_weights: NDArray[np.float64] | None = None
+    outage_bucket_count: int = 0
+
+
+def detect_outage_mask(
+    values: pl.DataFrame | NDArray[np.float64],
+    *,
+    min_run: int = 24,
+) -> NDArray[np.bool_]:
+    """Detect sensor-wide all-zero runs of at least ``min_run`` consecutive buckets.
+
+    Marks a bucket True if it is part of a contiguous run of at least ``min_run``
+    buckets with zero total alerts. With ``min_run=24`` on hourly data, this separates
+    multi-day logging outages from regular quiet nights.
+    """
+    validate_positive_int(min_run, "min_run")
+    if isinstance(values, pl.DataFrame):
+        value_cols = [col for col in values.columns if col != "Date"]
+        if values.is_empty() or not value_cols:
+            return np.zeros(len(values), dtype=bool)
+        array = _to_float64_array(values.select(value_cols))
+    else:
+        array = _to_float64_array(values)
+        if array.ndim == 1:
+            array = array[:, None]
+        if array.ndim != 2:
+            msg = f"values must be a 1D or 2D array, got {array.ndim}D"
+            raise ValueError(msg)
+        if array.shape[0] == 0 or array.shape[1] == 0:
+            return np.zeros(array.shape[0], dtype=bool)
+
+    finite_vals = np.where(np.isfinite(array), array, 0.0)
+    is_zero = finite_vals.sum(axis=1) <= 0.0
+    outage = np.zeros(len(is_zero), dtype=bool)
+
+    run_start = -1
+    for idx, silent in enumerate(is_zero):
+        if bool(silent):
+            if run_start < 0:
+                run_start = idx
+        else:
+            if run_start >= 0 and (idx - run_start) >= min_run:
+                outage[run_start:idx] = True
+            run_start = -1
+    if run_start >= 0 and (len(is_zero) - run_start) >= min_run:
+        outage[run_start:] = True
+    return outage
 
 
 def _to_float64_array(values: pl.DataFrame | NDArray[np.float64]) -> NDArray[np.float64]:
@@ -481,11 +528,22 @@ def prepare_forecast_split(
     lookback: int = 24,
     train_ratio: float = 0.5,
     val_ratio: float = 0.15,
+    mask_outages: bool = True,
+    min_outage_buckets: int = 24,
 ) -> tuple[ArcsinhScaler, SupervisedSplit]:
-    """Split a time-series frame into train/(optional val)/test arrays with ``ArcsinhScaler``."""
+    """Split a time-series frame into train/(optional val)/test arrays with ``ArcsinhScaler``.
+
+    Fits the scaler on training rows only. When ``mask_outages=True``, all-zero outage
+    runs (>= ``min_outage_buckets``) are detected inside the training split, excluded
+    from scaler fitting, and given zero weight in ``SupervisedSplit.train_weights``.
+    """
     _validate_train_ratio(train_ratio)
     _validate_val_ratio(val_ratio, train_ratio)
     validate_positive_int(lookback, "lookback")
+    if not isinstance(mask_outages, bool):
+        msg = f"mask_outages must be a bool, got {mask_outages!r}"
+        raise ValueError(msg)
+    validate_positive_int(min_outage_buckets, "min_outage_buckets")
     min_samples = 3 if val_ratio > 0.0 else 2
     raw_array, expected_sids, dt_series = _validate_top_frame(
         top_df,
@@ -510,9 +568,29 @@ def prepare_forecast_split(
     train_end_idx, val_end_idx = _compute_train_val_indices(n_samples, train_ratio, val_ratio)
 
     last_train_row = int(row_pos[train_end_idx - 1])
-    scaler = ArcsinhScaler(min_scale=1.0, clip_non_negative=True).fit(
-        raw_array[: last_train_row + 1]
-    )
+    train_raw_slice = raw_array[: last_train_row + 1]
+    train_weights: NDArray[np.float64] | None = None
+    outage_bucket_count = 0
+
+    if mask_outages:
+        outage_mask = detect_outage_mask(train_raw_slice, min_run=min_outage_buckets)
+        outage_bucket_count = int(outage_mask.sum())
+        active_train = train_raw_slice[~outage_mask]
+        if outage_bucket_count > 0 and active_train.shape[0] > 0:
+            scaler_input = active_train
+            train_row_positions = row_pos.slice(0, train_end_idx).to_numpy()
+            target_is_outage = outage_mask[train_row_positions]
+            if not bool(target_is_outage.all()):
+                train_weights = np.ascontiguousarray(
+                    np.where(target_is_outage, 0.0, 1.0),
+                    dtype=np.float64,
+                )
+        else:
+            scaler_input = train_raw_slice
+    else:
+        scaler_input = train_raw_slice
+
+    scaler = ArcsinhScaler(min_scale=1.0, clip_non_negative=True).fit(scaler_input)
     scaled = scaler.transform(raw_array)
     reframed = series_to_supervised(scaled, expected_sids, n_in=lookback, n_out=1, dropnan=True)
     values = np.asarray(reframed.to_numpy(order="c"), dtype=np.float64)
@@ -549,4 +627,6 @@ def prepare_forecast_split(
         val_x=val_x,
         val_y=val_y,
         val_index=val_index,
+        train_weights=train_weights,
+        outage_bucket_count=outage_bucket_count,
     )

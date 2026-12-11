@@ -28,7 +28,7 @@
 
 ## ✍️ Foreword
 
-NIDS sensors generate a huge number of alerts (mostly false positives) that are hard to make sense of. This repository analyzes three public captures (`SotM34`, `Threatglass`, and `USMA CDX`) using quantile count forecasting, conformal anomaly detection, alert risk scoring, and Time-Cosine episode correlation, compressing alerts by 98.7-99.9% with 100% Priority-1 recall.
+NIDS sensors generate a huge number of alerts (mostly false positives) that are hard to make sense of. This repository analyzes three public captures (`SotM34`, `Threatglass`, and `USMA CDX`) using quantile count forecasting, conformal anomaly detection, alert risk scoring, and host-graph episode correlation. Across the three datasets, raw alerts compress into attack episodes by 98.7-99.6% with 100% Priority-1 recall (0.84-0.98 Priority-1 AUROC without the Priority-1 floor).
 
 <div align="center">
   <img width="650" src="./img/example.png" alt="smart-network-sensor example">

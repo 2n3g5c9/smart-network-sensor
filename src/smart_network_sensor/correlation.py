@@ -1,8 +1,9 @@
-"""Multi-scale Risk-Based Alerting (RBA) and Time-Cosine episode correlation."""
+"""Alert risk scoring (RBA), MITRE ATT&CK tactic mapping, and episode correlation."""
 
+import ipaddress
 import math
-from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections import Counter, defaultdict, deque
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final
@@ -27,8 +28,12 @@ EPISODE_COLUMNS: Final[tuple[str, ...]] = (
     "end_time",
     "alert_count",
     "priority1_count",
+    "host_count",
     "max_risk",
     "min_priority",
+    "stage_count",
+    "forward_progression",
+    "tactics",
     "sid_sequence",
     "descriptions",
     "flows",
@@ -38,6 +43,19 @@ EPISODE_COLUMNS: Final[tuple[str, ...]] = (
     "IPdst",
     "Pdst",
 )
+
+TACTIC_STAGE: Final[dict[str, int]] = {
+    "Policy / Anomaly": 0,
+    "Reconnaissance": 1,
+    "Initial Access": 2,
+    "Execution": 3,
+    "Privilege Escalation": 4,
+    "Lateral Movement": 5,
+    "Command & Control": 6,
+    "Exfiltration / Impact": 7,
+}
+
+_INFRASTRUCTURE_PORTS: Final[tuple[str, ...]] = ("53", "67", "68", "123", "137", "138", "1900")
 
 _REQUIRED_CORRELATION_COLUMNS: Final[tuple[str, ...]] = (
     "Date",
@@ -64,24 +82,206 @@ _FLOW_STRUCT: Final[pl.Struct] = pl.Struct(
 )
 
 
+def _validate_unit_interval(value: float, name: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or not 0.0 <= float(value) <= 1.0
+    ):
+        msg = f"{name} must be a finite number in [0, 1], got {value!r}"
+        raise ValueError(msg)
+
+
+def is_special_infrastructure_ip(ip: str) -> bool:
+    """Return True for RFC/IANA multicast, broadcast, unspecified, or link-local IPs."""
+    if not ip:
+        return False
+    if ip == "255.255.255.255" or ip.endswith(".255"):
+        return True
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return bool(addr.is_multicast or addr.is_unspecified or addr.is_link_local)
+
+
+def detect_infrastructure_hubs(
+    alerts: pl.DataFrame,
+    *,
+    before: datetime | None = None,
+    min_peers: int = 15,
+) -> frozenset[str]:
+    """Find high-fan-in infrastructure hubs (DNS/NTP/SSDP/DHCP/NetBIOS) from past alerts.
+
+    Using only ``Date < before`` avoids test leakage while keeping shared resolvers
+    (like ``4.2.2.3`` or ``8.8.8.8``) and multicast addresses from linking unrelated
+    hosts into one episode (Freitas & Gharib 2024).
+    """
+    validate_positive_int(min_peers, "min_peers")
+    validate_alerts_frame(alerts, ("Date", "IPsrc", "Psrc", "IPdst", "Pdst"))
+    if alerts.is_empty():
+        return frozenset()
+
+    pool = alerts.filter(pl.col("Date") < before) if before is not None else alerts
+    if pool.is_empty():
+        return frozenset()
+
+    infra_rows = pool.filter(
+        pl.col("Pdst").cast(pl.String).is_in(_INFRASTRUCTURE_PORTS)
+        | pl.col("Psrc").cast(pl.String).is_in(_INFRASTRUCTURE_PORTS)
+    )
+    if infra_rows.is_empty():
+        return frozenset()
+
+    hubs: set[str] = set()
+    src_peers = (
+        infra_rows.group_by("IPsrc")
+        .agg(pl.col("IPdst").drop_nulls().n_unique().alias("_deg"))
+        .filter(pl.col("_deg") >= min_peers)
+    )
+    for ip in src_peers["IPsrc"].drop_nulls().to_list():
+        hubs.add(str(ip))
+
+    dst_peers = (
+        infra_rows.group_by("IPdst")
+        .agg(pl.col("IPsrc").drop_nulls().n_unique().alias("_deg"))
+        .filter(pl.col("_deg") >= min_peers)
+    )
+    for ip in dst_peers["IPdst"].drop_nulls().to_list():
+        hubs.add(str(ip))
+
+    return frozenset(hubs)
+
+
+def map_alert_to_tactic(
+    classification: str | None,
+    description: str | None = None,
+) -> tuple[str, int]:
+    """Map Snort/Suricata classification and description to a MITRE ATT&CK tactic and stage."""
+    cls = (classification or "").strip().lower()
+    desc = (description or "").strip().lower()
+
+    # High-precision description cues take precedence over generic Snort classtypes
+    if any(kw in desc for kw in ("exfiltration", "exfil", "data theft")):
+        return "Exfiltration / Impact", TACTIC_STAGE["Exfiltration / Impact"]
+    if any(kw in desc for kw in ("lateral", "smb admin share", "psexec", "worm propagation")):
+        return "Lateral Movement", TACTIC_STAGE["Lateral Movement"]
+    if any(
+        kw in desc
+        for kw in (
+            "c&c",
+            "c2",
+            "trojan",
+            "bot ",
+            "botnet",
+            "covert dns",
+            "rootkit",
+            "zbot",
+            "beacon",
+            "backdoor",
+            "malware",
+        )
+    ):
+        return "Command & Control", TACTIC_STAGE["Command & Control"]
+    if any(
+        kw in desc
+        for kw in (
+            "shellcode",
+            "cmd.exe",
+            "command injection",
+            "remote code execution",
+            "rce",
+            "overflow",
+            "sql injection",
+            "sql update injection",
+            "double decoding",
+            "poison null byte",
+        )
+    ):
+        return "Execution", TACTIC_STAGE["Execution"]
+
+    # Standard Snort 2 / Snort 3 / Suricata classtypes
+    if "network trojan" in cls or "backdoor" in cls:
+        return "Command & Control", TACTIC_STAGE["Command & Control"]
+    if any(
+        kw in cls
+        for kw in (
+            "administrator privilege",
+            "user privilege",
+            "default username",
+            "suspicious username",
+            "attempted admin",
+        )
+    ):
+        return "Privilege Escalation", TACTIC_STAGE["Privilege Escalation"]
+    if "executable code" in cls or "shellcode" in cls:
+        return "Execution", TACTIC_STAGE["Execution"]
+    if any(
+        kw in cls
+        for kw in (
+            "web application attack",
+            "vulnerable web application",
+            "misc attack",
+            "rpc",
+        )
+    ):
+        return "Initial Access", TACTIC_STAGE["Initial Access"]
+    if "denial of service" in cls:
+        return "Exfiltration / Impact", TACTIC_STAGE["Exfiltration / Impact"]
+    if any(kw in cls for kw in ("network scan", "recon", "information leak")):
+        return "Reconnaissance", TACTIC_STAGE["Reconnaissance"]
+
+    # Description fallback for preprocessor / uncategorized rules
+    if any(
+        kw in desc
+        for kw in (
+            "scan",
+            "nmap",
+            "ping",
+            "vrfy",
+            "directory traversal",
+            "/etc/passwd",
+            "admin.php",
+            "discover",
+            "unicode",
+            "oversize request",
+        )
+    ):
+        return "Reconnaissance", TACTIC_STAGE["Reconnaissance"]
+    if any(
+        kw in desc for kw in ("exe ", "dll", "jar", "java archive", "exploit", "attack-responses")
+    ):
+        return "Initial Access", TACTIC_STAGE["Initial Access"]
+
+    return "Policy / Anomaly", TACTIC_STAGE["Policy / Anomaly"]
+
+
 @dataclass(frozen=True)
 class RiskWeights:
-    """Module weights for five-hypothesis continuous alert risk prioritization."""
+    """Weights and damping factors for alert risk scoring."""
 
-    variety_1h: float = 0.44
-    accumulation_1m: float = 0.24
-    rule_level: float = 0.12
-    rarity_1d: float = 0.10
-    conformal_surprise: float = 0.10
+    variety_1h: float = 0.25
+    peer_fan_1h: float = 0.10
+    accumulation_1m: float = 0.15
+    rule_level: float = 0.20
+    rarity_1d: float = 0.15
+    conformal_surprise: float = 0.15
+    periodicity_penalty: float = 0.55
+    infra_penalty: float = 0.60
 
     def __post_init__(self) -> None:
         validate_non_negative_float(self.variety_1h, "variety_1h")
+        validate_non_negative_float(self.peer_fan_1h, "peer_fan_1h")
         validate_non_negative_float(self.accumulation_1m, "accumulation_1m")
         validate_non_negative_float(self.rule_level, "rule_level")
         validate_non_negative_float(self.rarity_1d, "rarity_1d")
         validate_non_negative_float(self.conformal_surprise, "conformal_surprise")
+        _validate_unit_interval(self.periodicity_penalty, "periodicity_penalty")
+        _validate_unit_interval(self.infra_penalty, "infra_penalty")
         total = (
             self.variety_1h
+            + self.peer_fan_1h
             + self.accumulation_1m
             + self.rule_level
             + self.rarity_1d
@@ -91,10 +291,11 @@ class RiskWeights:
             msg = "Sum of RiskWeights must be strictly positive"
             raise ValueError(msg)
 
-    def normalized(self) -> tuple[float, float, float, float, float]:
-        """Return unit-sum weights across the five risk hypotheses."""
+    def normalized(self) -> tuple[float, float, float, float, float, float]:
+        """Return normalized weights summing to 1 across the six risk terms."""
         total = (
             self.variety_1h
+            + self.peer_fan_1h
             + self.accumulation_1m
             + self.rule_level
             + self.rarity_1d
@@ -102,6 +303,7 @@ class RiskWeights:
         )
         return (
             self.variety_1h / total,
+            self.peer_fan_1h / total,
             self.accumulation_1m / total,
             self.rule_level / total,
             self.rarity_1d / total,
@@ -114,7 +316,7 @@ _DEFAULT_RISK_WEIGHTS: Final[RiskWeights] = RiskWeights()
 
 @dataclass(frozen=True)
 class EpisodeSummary:
-    """Compression, host attribution, and Priority-1 recall metrics for correlated episodes."""
+    """Summary statistics for correlated episodes (compression, host spread, P1 recall)."""
 
     raw_test_alerts: int
     escalated_alerts: int
@@ -127,6 +329,9 @@ class EpisodeSummary:
     spotted_ports: int
     most_aggressive_machines: list[str]
     most_targeted_machines: list[str]
+    multi_stage_episodes: int = 0
+    max_episode_hosts: int = 0
+    singleton_episodes: int = 0
 
     def to_frame(self) -> pl.DataFrame:
         """Convert episode summary metrics into a two-column Polars DataFrame."""
@@ -134,6 +339,14 @@ class EpisodeSummary:
             100.0 * self.escalated_alerts / self.raw_test_alerts
             if self.raw_test_alerts > 0
             else 0.0
+        )
+        multi_pct = (
+            100.0 * self.multi_stage_episodes / self.episode_count
+            if self.episode_count > 0
+            else 0.0
+        )
+        single_pct = (
+            100.0 * self.singleton_episodes / self.episode_count if self.episode_count > 0 else 0.0
         )
         rows = [
             ("Test-horizon raw alerts", f"{self.raw_test_alerts:,}"),
@@ -144,7 +357,16 @@ class EpisodeSummary:
             ("Correlated attack episodes", f"{self.episode_count:,}"),
             ("Alert-to-episode compression", f"{self.compression_ratio:.2f}%"),
             (
-                "Priority-1 recall",
+                "Multi-stage episodes (>=2 tactics)",
+                f"{self.multi_stage_episodes:,} ({multi_pct:.1f}%)",
+            ),
+            (
+                "Episode spread (max hosts / singletons)",
+                f"{self.max_episode_hosts:,} max hosts, "
+                f"{self.singleton_episodes:,} singletons ({single_pct:.1f}%)",
+            ),
+            (
+                "Priority-1 recall (with P1 floor)",
                 f"{self.priority1_recall:.2f}% "
                 f"({self.priority1_retained_alerts:,}/{self.priority1_test_alerts:,})",
             ),
@@ -167,7 +389,7 @@ class EpisodeSummary:
         return render_table(
             self.to_frame(),
             title="Episode Summary",
-            subtitle="Correlated episode compression, Priority-1 recall, and top involved hosts",
+            subtitle="Compression, tactic stages, host spread, and Priority-1 recall",
             key_column="Metric",
             wrap_columns={"Value"},
         ).to_html()
@@ -245,13 +467,19 @@ def score_alert_risk(
     freq: Frequency = "h",
     weights: RiskWeights = _DEFAULT_RISK_WEIGHTS,
 ) -> pl.Series:
-    """Compute continuous ``[0, 1]`` risk scores per alert using five causal RBA signals."""
+    """Score each alert in ``[0, 1]`` from six online behavioral and rule signals.
+
+    Combines directed SID variety, peer fan-in/fan-out, short-term burst rate, rule
+    priority, historical bucket rarity, and conformal surprisal, with damping for
+    periodic flows (Uetz et al., CATS 2026) and multicast/broadcast traffic
+    (Yang et al., USENIX Security 2024).
+    """
     validate_frequency(freq)
     validate_alerts_frame(alerts, _REQUIRED_CORRELATION_COLUMNS)
     if alerts.is_empty():
         return pl.Series("risk_score", [], dtype=pl.Float64)
 
-    w_var, w_acc, w_lvl, w_rar, w_conf = weights.normalized()
+    w_var, w_fan, w_acc, w_lvl, w_rar, w_conf = weights.normalized()
 
     prep = (
         alerts.lazy()
@@ -302,11 +530,23 @@ def score_alert_risk(
     left_1m = 0
     left_1h = 0
 
-    # O(1) exact triangle-kernel accumulators: sum(1 - (t - t_k) / W) = cnt - (t * cnt - tsum) / W
-    host_1m_cnt: Counter[str] = Counter()
-    host_1m_tsum: defaultdict[str, int] = defaultdict(int)
-    host_sid_cnt: dict[str, dict[str, int]] = defaultdict(dict)
-    host_sid_last_us: dict[str, dict[str, int]] = defaultdict(dict)
+    # Directed O(1) triangle-kernel accumulators
+    src_1m_cnt: Counter[str] = Counter()
+    src_1m_tsum: defaultdict[str, int] = defaultdict(int)
+    dst_1m_cnt: Counter[str] = Counter()
+    dst_1m_tsum: defaultdict[str, int] = defaultdict(int)
+
+    # Directed 1h SID variety and (host, SID) peer fan-out / fan-in counters
+    src_sid_cnt: dict[str, dict[str, int]] = defaultdict(dict)
+    src_sid_last_us: dict[str, dict[str, int]] = defaultdict(dict)
+    dst_sid_cnt: dict[str, dict[str, int]] = defaultdict(dict)
+    dst_sid_last_us: dict[str, dict[str, int]] = defaultdict(dict)
+    src_sid_peers: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    dst_sid_peers: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+
+    # Causal flow periodicity tracker per (src, dst, sid)
+    flow_last_us: dict[tuple[str, str, str], int] = {}
+    flow_dts: dict[tuple[str, str, str], deque[float]] = defaultdict(lambda: deque(maxlen=8))
 
     # Update bucket rarity only when moving to a new bucket so bursts do not invert rarity
     prior_bucket_total = 0
@@ -314,14 +554,24 @@ def score_alert_risk(
     current_bucket = buckets[0]
     current_bucket_sids: set[str] = set()
 
-    def _triangle_acc(ip: str, now_us: int) -> float:
-        cnt = host_1m_cnt.get(ip, 0)
+    infra_cache: dict[str, bool] = {}
+
+    def _is_infra(ip: str) -> bool:
+        cached = infra_cache.get(ip)
+        if cached is None:
+            cached = is_special_infrastructure_ip(ip)
+            infra_cache[ip] = cached
+        return cached
+
+    def _triangle_acc(
+        cnt_map: Counter[str], tsum_map: defaultdict[str, int], ip: str, now_us: int
+    ) -> float:
+        cnt = cnt_map.get(ip, 0)
         if cnt <= 1:
             return 1.0
-        return max(1.0, float(cnt) - float(now_us * cnt - host_1m_tsum[ip]) * inv_win_1m)
+        return max(1.0, float(cnt) - float(now_us * cnt - tsum_map[ip]) * inv_win_1m)
 
-    def _triangle_variety(ip: str, now_us: int) -> float:
-        last_map = host_sid_last_us.get(ip)
+    def _triangle_variety(last_map: dict[str, int] | None, now_us: int) -> float:
         if not last_map or len(last_map) <= 1:
             return 1.0
         return max(
@@ -350,19 +600,19 @@ def score_alert_risk(
             old_src = srcs[left_1m]
             old_dst = dsts[left_1m]
             if old_src:
-                host_1m_cnt[old_src] -= 1
-                host_1m_tsum[old_src] -= old_t
-            if old_dst and old_dst != old_src:
-                host_1m_cnt[old_dst] -= 1
-                host_1m_tsum[old_dst] -= old_t
+                src_1m_cnt[old_src] -= 1
+                src_1m_tsum[old_src] -= old_t
+            if old_dst:
+                dst_1m_cnt[old_dst] -= 1
+                dst_1m_tsum[old_dst] -= old_t
             left_1m += 1
 
         if src:
-            host_1m_cnt[src] += 1
-            host_1m_tsum[src] += t_us
-        if dst and dst != src:
-            host_1m_cnt[dst] += 1
-            host_1m_tsum[dst] += t_us
+            src_1m_cnt[src] += 1
+            src_1m_tsum[src] += t_us
+        if dst:
+            dst_1m_cnt[dst] += 1
+            dst_1m_tsum[dst] += t_us
 
         while t_us - int(us_times[left_1h]) >= win_1h_us:
             old_src = srcs[left_1h]
@@ -370,54 +620,125 @@ def score_alert_risk(
             old_sid = sids[left_1h]
             if old_sid:
                 if old_src:
-                    s_map = host_sid_cnt[old_src]
+                    s_map = src_sid_cnt[old_src]
                     if s_map[old_sid] <= 1:
                         del s_map[old_sid]
-                        host_sid_last_us[old_src].pop(old_sid, None)
+                        src_sid_last_us[old_src].pop(old_sid, None)
                     else:
                         s_map[old_sid] -= 1
-                if old_dst and old_dst != old_src:
-                    d_map = host_sid_cnt[old_dst]
+                    if old_dst:
+                        sp_map = src_sid_peers[(old_src, old_sid)]
+                        if sp_map[old_dst] <= 1:
+                            del sp_map[old_dst]
+                        else:
+                            sp_map[old_dst] -= 1
+                if old_dst:
+                    d_map = dst_sid_cnt[old_dst]
                     if d_map[old_sid] <= 1:
                         del d_map[old_sid]
-                        host_sid_last_us[old_dst].pop(old_sid, None)
+                        dst_sid_last_us[old_dst].pop(old_sid, None)
                     else:
                         d_map[old_sid] -= 1
+                    if old_src:
+                        dp_map = dst_sid_peers[(old_dst, old_sid)]
+                        if dp_map[old_src] <= 1:
+                            del dp_map[old_src]
+                        else:
+                            dp_map[old_src] -= 1
             left_1h += 1
 
         if sid:
             if src:
-                s_map = host_sid_cnt[src]
+                s_map = src_sid_cnt[src]
                 s_map[sid] = s_map.get(sid, 0) + 1
-                host_sid_last_us[src][sid] = t_us
-            if dst and dst != src:
-                d_map = host_sid_cnt[dst]
+                src_sid_last_us[src][sid] = t_us
+                if dst:
+                    src_sid_peers[(src, sid)][dst] += 1
+            if dst:
+                d_map = dst_sid_cnt[dst]
                 d_map[sid] = d_map.get(sid, 0) + 1
-                host_sid_last_us[dst][sid] = t_us
+                dst_sid_last_us[dst][sid] = t_us
+                if src:
+                    dst_sid_peers[(dst, sid)][src] += 1
 
-        v_eff = max(
-            _triangle_variety(src, t_us) if src else 1.0,
-            _triangle_variety(dst, t_us) if dst else 1.0,
+        # Periodic flow detector (median interval >= 5s and CV < 0.25)
+        clockwork_score = 0.0
+        if weights.periodicity_penalty > 0.0 and src and dst and sid:
+            flow_key = (src, dst, sid)
+            prev_us = flow_last_us.get(flow_key)
+            flow_last_us[flow_key] = t_us
+            if prev_us is not None and t_us > prev_us:
+                dts = flow_dts[flow_key]
+                dts.append(float(t_us - prev_us) / 1_000_000.0)
+                if len(dts) >= 5:
+                    dt_arr = np.fromiter(dts, dtype=np.float64, count=len(dts))
+                    med_dt = float(np.median(dt_arr))
+                    if med_dt >= 5.0:
+                        mean_dt = float(dt_arr.mean())
+                        cv = float(dt_arr.std() / max(mean_dt, 1e-9))
+                        if cv < 0.25:
+                            clockwork_score = max(0.0, 1.0 - cv / 0.25)
+
+        src_infra = _is_infra(src) if src else False
+        dst_infra = _is_infra(dst) if dst else False
+
+        # 1. Directed SID variety (source primary; destination attenuated to avoid hub bleed)
+        v_src = _triangle_variety(src_sid_last_us.get(src), t_us) if src else 1.0
+        v_dst = (
+            _triangle_variety(dst_sid_last_us.get(dst), t_us) if (dst and not dst_infra) else 1.0
         )
+        v_eff = max(v_src, 1.0 + 0.35 * max(0.0, v_dst - 1.0))
         s_var = 1.0 - 1.0 / (1.0 + 0.8 * max(0.0, v_eff - 1.0))
 
-        a_eff = max(
-            _triangle_acc(src, t_us) if src else 1.0,
-            _triangle_acc(dst, t_us) if dst else 1.0,
+        # 2. Directed peer fan-out (bot/scanner sweep) & non-infra fan-in (distributed assault)
+        if sid:
+            fan_out = len(src_sid_peers[(src, sid)]) if src else 1
+            fan_in = len(dst_sid_peers[(dst, sid)]) if (dst and not dst_infra) else 1
+            fan_eff = max(fan_out, fan_in)
+            s_fan = 1.0 - 1.0 / (1.0 + 0.5 * math.log1p(max(0.0, float(fan_eff - 1))))
+        else:
+            s_fan = 0.0
+
+        # 3. Directed burst accumulation (1m)
+        a_src = _triangle_acc(src_1m_cnt, src_1m_tsum, src, t_us) if src else 1.0
+        a_dst = (
+            _triangle_acc(dst_1m_cnt, dst_1m_tsum, dst, t_us) if (dst and not dst_infra) else 1.0
         )
+        a_eff = max(a_src, a_dst)
         s_acc = 1.0 - 1.0 / (1.0 + math.log1p(max(0.0, a_eff - 1.0)))
 
+        # 4. Rule severity level
         s_lvl = _PRIORITY_SCORES.get(prios[idx], 0.10)
+
+        # 5. Historical bucket rarity
         s_rar = (
             0.5 if prior_bucket_total == 0 else 1.0 - (sid_prior_buckets[sid] / prior_bucket_total)
         )
 
+        # 6. Nonlinear calibrated conformal surprisal (normal p >= 0.10 maps to 0.0)
         pval = pval_lookup.get((b_ts, sid)) if b_ts is not None else None
-        s_conf = (1.0 - pval) if pval is not None else s_rar
+        if pval is not None:
+            surprisal = max(0.0, -math.log10(max(pval, 1e-12)) - 1.0)
+            s_conf = 1.0 - 1.0 / (1.0 + 2.0 * surprisal)
+        else:
+            s_conf = s_rar
 
-        sorted_scores[idx] = (
-            w_var * s_var + w_acc * s_acc + w_lvl * s_lvl + w_rar * s_rar + w_conf * s_conf
+        raw_score = (
+            w_var * s_var
+            + w_fan * s_fan
+            + w_acc * s_acc
+            + w_lvl * s_lvl
+            + w_rar * s_rar
+            + w_conf * s_conf
         )
+
+        damping = 1.0
+        if clockwork_score > 0.0:
+            damping *= 1.0 - weights.periodicity_penalty * clockwork_score
+        if weights.infra_penalty > 0.0 and (src_infra or dst_infra):
+            damping *= 1.0 - weights.infra_penalty
+
+        sorted_scores[idx] = raw_score * damping
 
     restored = np.empty(n_rows, dtype=np.float64)
     restored[order] = np.clip(sorted_scores, 0.0, 1.0)
@@ -430,22 +751,30 @@ def _build_entity_embedding(
     p_dst: str | None,
     sid: str,
     classification: str,
+    tactic: str,
+    *,
+    suppressed_hubs: frozenset[str],
+    suppress_special_ips: bool,
 ) -> dict[str, float]:
     vec: dict[str, float] = {}
-    if ip_src:
-        k_src = f"host:{ip_src}"
-        vec[k_src] = vec.get(k_src, 0.0) + 1.0
-        k_s24 = f"net24:{_subnet24(ip_src)}"
-        vec[k_s24] = max(vec.get(k_s24, 0.0), 0.45)
-    if ip_dst:
-        k_dst = f"host:{ip_dst}"
-        vec[k_dst] = vec.get(k_dst, 0.0) + 1.0
-        k_d24 = f"net24:{_subnet24(ip_dst)}"
-        vec[k_d24] = max(vec.get(k_d24, 0.0), 0.45)
+    for host_ip in (ip_src, ip_dst):
+        if not host_ip:
+            continue
+        if suppress_special_ips and is_special_infrastructure_ip(host_ip):
+            continue
+        if host_ip in suppressed_hubs:
+            continue
+        k_host = f"host:{host_ip}"
+        vec[k_host] = vec.get(k_host, 0.0) + 1.0
+        k_s24 = f"net24:{_subnet24(host_ip)}"
+        vec[k_s24] = max(vec.get(k_s24, 0.0), 0.40)
+
     if sid:
         vec[f"sid:{sid}"] = 0.30
-    if classification:
-        vec[f"cls:{classification}"] = 0.20
+    if tactic and tactic != "Policy / Anomaly":
+        vec[f"tac:{tactic}"] = 0.20
+    elif classification:
+        vec[f"cls:{classification}"] = 0.15
     pcls = _port_class(p_dst)
     if pcls:
         vec[f"pcls:{pcls}"] = 0.15
@@ -471,8 +800,12 @@ def _episode_schema(date_dtype: pl.DataType | None = None) -> dict[str, pl.DataT
         "end_time": resolved_date,
         "alert_count": pl.Int64(),
         "priority1_count": pl.Int64(),
+        "host_count": pl.Int64(),
         "max_risk": pl.Float64(),
         "min_priority": pl.String(),
+        "stage_count": pl.Int64(),
+        "forward_progression": pl.Boolean(),
+        "tactics": pl.List(pl.String()),
         "sid_sequence": pl.List(pl.String()),
         "descriptions": pl.List(pl.String()),
         "flows": pl.List(_FLOW_STRUCT),
@@ -508,8 +841,19 @@ def correlate_episodes(
     priority1_floor: float = 0.0,
     time_threshold: timedelta = timedelta(minutes=15),
     theta_seconds: float = 1350.0,
+    suppress_special_ips: bool = True,
+    suppress_infra_hubs: bool = True,
+    ignore_hubs: Collection[str] | None = None,
+    joint_time_cosine: bool = True,
+    max_episode_span: timedelta | None = None,
 ) -> pl.DataFrame:
-    """Correlate escalated alerts into multi-step attack episodes via Time-Cosine graphs."""
+    """Group escalated alerts into attack episodes with hub filtering and tactic tags.
+
+    Excludes shared infrastructure hubs (DNS/NTP/SSDP/DHCP/NetBIOS and multicast/broadcast
+    addresses), links alerts under the joint Time-Cosine threshold
+    (``dt + theta * d_cos < delta``), and caps total episode duration to prevent
+    single-linkage chaining across unrelated hosts.
+    """
     validate_alerts_frame(alerts, _REQUIRED_CORRELATION_COLUMNS)
     validate_non_negative_float(risk_threshold, "risk_threshold")
     validate_non_negative_float(priority1_floor, "priority1_floor")
@@ -517,6 +861,9 @@ def correlate_episodes(
     delta_sec = time_threshold.total_seconds()
     if delta_sec <= 0.0:
         msg = f"time_threshold must be > 0s, got {time_threshold!r}"
+        raise ValueError(msg)
+    if max_episode_span is not None and max_episode_span.total_seconds() <= 0.0:
+        msg = f"max_episode_span must be > 0s, got {max_episode_span!r}"
         raise ValueError(msg)
 
     date_dtype = alerts.schema["Date"]
@@ -527,6 +874,11 @@ def correlate_episodes(
     if len(scores) != len(alerts):
         msg = f"Length mismatch between alerts ({len(alerts)}) and risk_scores ({len(scores)})"
         raise ValueError(msg)
+
+    suppressed: set[str] = {str(ip) for ip in ignore_hubs} if ignore_hubs is not None else set()
+    if suppress_infra_hubs:
+        suppressed |= set(detect_infrastructure_hubs(alerts, before=test_start))
+    suppressed_hubs = frozenset(suppressed)
 
     work_lf = alerts.with_columns(scores.cast(pl.Float64).alias("_risk")).lazy()
     if test_start is not None:
@@ -567,14 +919,25 @@ def correlate_episodes(
     n_esc = len(esc_prep)
     us_arr = esc_prep["_us"].to_numpy()
     delta_us = int(delta_sec * 1_000_000)
+    resolved_span = (
+        max_episode_span
+        if max_episode_span is not None
+        else (time_threshold * 4 if joint_time_cosine else None)
+    )
+    max_span_us = int(resolved_span.total_seconds() * 1_000_000) if resolved_span is not None else 0
 
     sids_list: list[str] = esc_prep["_sid"].to_list()
     cls_list: list[str] = esc_prep["_cls"].to_list()
+    desc_col: list[str | None] = esc_prep["_desc"].to_list()
     srcs_list: list[str] = esc_prep["_src"].to_list()
     dsts_list: list[str] = esc_prep["_dst"].to_list()
     pdsts_list: list[str | None] = esc_prep["_pdst"].to_list()
 
-    # Coalesce identical (IPsrc, IPdst, Pdst, SID) micro-bursts within delta_us
+    tactics_mapped = [
+        map_alert_to_tactic(cls_v, desc_v) for cls_v, desc_v in zip(cls_list, desc_col, strict=True)
+    ]
+
+    # Coalesce identical (IPsrc, IPdst, Pdst, SID) micro-bursts within delta_us (and span cap)
     atoms: list[_FlowAtom] = []
     last_atom_by_key: dict[tuple[str, str, str | None, str], int] = {}
 
@@ -582,7 +945,10 @@ def correlate_episodes(
         t_us = int(us_arr[idx])
         key = (srcs_list[idx], dsts_list[idx], pdsts_list[idx], sids_list[idx])
         atom_idx = last_atom_by_key.get(key)
-        if atom_idx is not None and t_us - atoms[atom_idx].end_us < delta_us:
+        within_span = (
+            max_span_us <= 0 or atom_idx is None or (t_us - atoms[atom_idx].start_us <= max_span_us)
+        )
+        if atom_idx is not None and t_us - atoms[atom_idx].end_us < delta_us and within_span:
             atoms[atom_idx].end_us = t_us
             atoms[atom_idx].row_indices.append(idx)
         else:
@@ -592,13 +958,18 @@ def correlate_episodes(
                 pdsts_list[idx],
                 sids_list[idx],
                 cls_list[idx],
+                tactics_mapped[idx][0],
+                suppressed_hubs=suppressed_hubs,
+                suppress_special_ips=suppress_special_ips,
             )
             atoms.append(_FlowAtom(start_us=t_us, end_us=t_us, embedding=emb, row_indices=[idx]))
             last_atom_by_key[key] = len(atoms) - 1
 
-    # Connected components over the Time-Cosine similarity graph
+    # Connected components over the Time-Cosine similarity graph with span guard
     n_atoms = len(atoms)
     parent = list(range(n_atoms))
+    comp_start = [atom.start_us for atom in atoms]
+    comp_end = [atom.end_us for atom in atoms]
 
     def _find(x: int) -> int:
         while parent[x] != x:
@@ -608,11 +979,20 @@ def correlate_episodes(
 
     def _union(a: int, b: int) -> None:
         ra, rb = _find(a), _find(b)
-        if ra != rb:
-            if ra < rb:
-                parent[rb] = ra
-            else:
-                parent[ra] = rb
+        if ra == rb:
+            return
+        new_start = min(comp_start[ra], comp_start[rb])
+        new_end = max(comp_end[ra], comp_end[rb])
+        if max_span_us > 0 and (new_end - new_start) > max_span_us:
+            return
+        if ra < rb:
+            parent[rb] = ra
+            comp_start[ra] = new_start
+            comp_end[ra] = new_end
+        else:
+            parent[ra] = rb
+            comp_start[rb] = new_start
+            comp_end[rb] = new_end
 
     left_atom = 0
     for i in range(n_atoms):
@@ -621,9 +1001,15 @@ def correlate_episodes(
             left_atom += 1
         for j in range(left_atom, i):
             aj = atoms[j]
-            if ai.start_us - aj.end_us >= delta_us:
+            gap_us = ai.start_us - aj.end_us
+            if gap_us >= delta_us:
                 continue
-            if theta_seconds * _cosine_distance(ai.embedding, aj.embedding) < delta_sec:
+            d_cos = _cosine_distance(ai.embedding, aj.embedding)
+            if joint_time_cosine:
+                dt_s = max(0.0, float(gap_us) / 1_000_000.0)
+                if dt_s + theta_seconds * d_cos < delta_sec:
+                    _union(i, j)
+            elif theta_seconds * d_cos < delta_sec:
                 _union(i, j)
 
     comp_rows: dict[int, list[int]] = defaultdict(list)
@@ -631,7 +1017,6 @@ def correlate_episodes(
         comp_rows[_find(atom_idx)].extend(atom.row_indices)
 
     dates_col: list[datetime | None] = esc_prep["Date"].to_list()
-    desc_col: list[str | None] = esc_prep["_desc"].to_list()
     prio_col: list[str | None] = esc_prep["_prio"].to_list()
     psrc_col: list[str | None] = esc_prep["_psrc"].to_list()
     esc_risk = np.asarray(esc_prep["_risk"].to_numpy(), dtype=np.float64)
@@ -640,6 +1025,8 @@ def correlate_episodes(
     for member_indices in comp_rows.values():
         member_indices.sort()
         sid_seq: list[str] = []
+        tactic_seq: list[str] = []
+        stage_seq: list[int] = []
         desc_seq: list[str] = []
         desc_seen: set[str] = set()
         flows: set[tuple[str, str, str | None]] = set()
@@ -655,6 +1042,10 @@ def correlate_episodes(
             sid_val = sids_list[r_idx]
             if sid_val and (not sid_seq or sid_seq[-1] != sid_val):
                 sid_seq.append(sid_val)
+            tac_val, stg_val = tactics_mapped[r_idx]
+            if stg_val > 0 and (not tactic_seq or tactic_seq[-1] != tac_val):
+                tactic_seq.append(tac_val)
+                stage_seq.append(stg_val)
             d_val = desc_col[r_idx]
             if d_val is not None and d_val not in desc_seen:
                 desc_seen.add(d_val)
@@ -687,6 +1078,8 @@ def correlate_episodes(
 
         min_prio = str(min(priorities)) if priorities else "4"
         max_r = float(esc_risk[member_indices].max())
+        uniq_stages = len(set(stage_seq))
+        fwd_prog = any(stage_seq[k + 1] > stage_seq[k] for k in range(len(stage_seq) - 1))
         sorted_flows = [
             {"IPsrc": s, "IPdst": d, "Pdst": p}
             for s, d, p in sorted(flows, key=lambda f: (f[0], f[1], "" if f[2] is None else f[2]))
@@ -695,8 +1088,12 @@ def correlate_episodes(
         cols["end_time"].append(dates_col[member_indices[-1]])
         cols["alert_count"].append(len(member_indices))
         cols["priority1_count"].append(p1_count)
+        cols["host_count"].append(len(ip_srcs | ip_dsts))
         cols["max_risk"].append(max_r)
         cols["min_priority"].append(min_prio)
+        cols["stage_count"].append(uniq_stages)
+        cols["forward_progression"].append(fwd_prog)
+        cols["tactics"].append(tactic_seq)
         cols["sid_sequence"].append(sid_seq)
         cols["descriptions"].append(desc_seq)
         cols["flows"].append(sorted_flows)
@@ -720,7 +1117,7 @@ def summarize_episodes(
     test_start: datetime | None = None,
     top_k: int = 5,
 ) -> EpisodeSummary:
-    """Summarize episode compression ratio, exact Priority-1 recall, and top hosts."""
+    """Compute episode compression, host spread, Priority-1 recall, and top hosts."""
     validate_positive_int(top_k, "top_k")
 
     if raw_alerts.is_empty():
@@ -766,11 +1163,33 @@ def summarize_episodes(
             spotted_ports=0,
             most_aggressive_machines=[],
             most_targeted_machines=[],
+            multi_stage_episodes=0,
+            max_episode_hosts=0,
+            singleton_episodes=0,
         )
 
     spotted_machines, spotted_ports, most_aggressive, most_targeted = _summarize_hosts_and_ports(
         episodes,
         top_k,
+    )
+    multi_stage = (
+        int((episodes["stage_count"] >= 2).sum()) if "stage_count" in episodes.columns else 0
+    )
+    if "host_count" in episodes.columns:
+        max_h_raw = episodes["host_count"].max()
+        max_hosts = int(max_h_raw) if isinstance(max_h_raw, int | float) else 0
+    else:
+        max_hosts = max(
+            (
+                len(set(s) | set(d))
+                for s, d in zip(
+                    episodes["IPsrc"].to_list(), episodes["IPdst"].to_list(), strict=True
+                )
+            ),
+            default=0,
+        )
+    singletons = (
+        int((episodes["alert_count"] == 1).sum()) if "alert_count" in episodes.columns else 0
     )
 
     return EpisodeSummary(
@@ -785,4 +1204,7 @@ def summarize_episodes(
         spotted_ports=spotted_ports,
         most_aggressive_machines=most_aggressive,
         most_targeted_machines=most_targeted,
+        multi_stage_episodes=multi_stage,
+        max_episode_hosts=max_hosts,
+        singleton_episodes=singletons,
     )

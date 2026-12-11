@@ -9,6 +9,7 @@ from typing import Final
 import numpy as np
 import polars as pl
 from numpy.typing import NDArray
+from sklearn.metrics import roc_auc_score
 
 from smart_network_sensor._validation import Frequency, with_date_column
 from smart_network_sensor.anomalies import (
@@ -66,6 +67,8 @@ class CaptureSpec:
     theta_seconds: float
     alpha: float = 0.02
     seed: int = 42
+    mask_outages: bool = True
+    min_outage_buckets: int = 24
     outage_spans: tuple[tuple[datetime, datetime, str], ...] = ()
     rationale: str = ""
 
@@ -80,12 +83,13 @@ class CaptureSpec:
 
     @property
     def conformal_config(self) -> ConformalConfig:
-        """Build the BH-FDR conformal calibration configuration for this capture."""
+        """Build the pooled BH-FDR and conformal e-value configuration."""
         return ConformalConfig(
             alpha=self.alpha,
             regime_aware=self.regime_aware,
-            combination="harmonic",
+            combination="e_value",
             fdr_control="bh",
+            calibration_mode="pooled",
         )
 
 
@@ -130,8 +134,8 @@ CAPTURE_PRESETS: Final[dict[str, CaptureSpec]] = {
             (datetime(2005, 3, 2, 0), datetime(2005, 3, 11, 10), "9.5d sensor blackout"),
         ),
         rationale=(
-            "Top-50 SIDs (~99% volume), 24h diurnal window, risk_threshold=0.65 filters "
-            "noisy ICMP singletons while retaining 100% of Priority-1 alerts."
+            "Top 50 train-horizon SIDs, 24h lookback with outage masking (>=24h), "
+            "pooled conformal + CUSUM, directed RBA."
         ),
     ),
     "threatglass": CaptureSpec(
@@ -150,8 +154,8 @@ CAPTURE_PRESETS: Final[dict[str, CaptureSpec]] = {
         time_threshold=timedelta(hours=6),
         theta_seconds=32400.0,
         rationale=(
-            "Daily buckets (no intraday cycle → regime_aware=False), 14d lookback, "
-            "risk_threshold=0.70 suppresses ambient sandbox chatter above the 0.76 median."
+            "Daily grid (pooled m_eff > 4,000), 14d lookback, hub exclusion + "
+            "span-capped Time-Cosine to avoid merging hosts through shared DNS/UPnP."
         ),
     ),
     "usma_cdx": CaptureSpec(
@@ -173,8 +177,8 @@ CAPTURE_PRESETS: Final[dict[str, CaptureSpec]] = {
             (datetime(2009, 11, 8, 18), datetime(2009, 11, 9, 8), "14h overnight pause"),
         ),
         rationale=(
-            "Compact 93h exercise: 25% validation (~20h) keeps both daytime and nighttime "
-            "diurnal conformal buffers above min_regime_samples=8."
+            "Short 93h capture: 25% validation (~20h) covers day/night regimes; "
+            "periodicity and multicast damping filter 29.6s PIM hellos while fan-in catches ClamAV."
         ),
     ),
 }
@@ -211,12 +215,13 @@ def summarize_capture_config(spec: CaptureSpec) -> pl.DataFrame:
         ),
         (
             "Conformal detector",
-            f"\u03b1={spec.alpha:g}, harmonic combination, BH-FDR, {regime_txt}",
+            f"pooled finite-sample, alpha={spec.alpha:g}, e-value + CUSUM, BH-FDR, {regime_txt}",
         ),
         (
             "Episode correlation",
-            f"risk ≥ {spec.risk_threshold:.2f} (P1 floor=0.00), "
-            f"Δt ≤ {_format_window_delta(spec.time_threshold)}, θ={spec.theta_seconds:,.0f}s",
+            f"RBA risk >= {spec.risk_threshold:.2f} (P1 floor=0.00), "
+            f"dt + theta*d_cos <= {_format_window_delta(spec.time_threshold)}, "
+            f"theta={spec.theta_seconds:,.0f}s, hub filtering",
         ),
     ]
     if spec.rationale:
@@ -269,6 +274,8 @@ def fit_capture_runs(
             lookback=spec.lookback,
             train_ratio=spec.train_ratio,
             val_ratio=spec.val_ratio,
+            mask_outages=spec.mask_outages,
+            min_outage_buckets=spec.min_outage_buckets,
         )
 
         q_res = train_quantile_forecaster(
@@ -276,6 +283,7 @@ def fit_capture_runs(
             split.train_y,
             val_x=split.val_x,
             val_y=split.val_y,
+            sample_weights=split.train_weights,
             config=spec.forecast_config,
         )
 
@@ -359,13 +367,14 @@ def summarize_forecast_benchmark(runs: Sequence[CaptureBenchmarkRun]) -> pl.Data
                 "Train Median RMSE": float(rmse_by_model["Train Median"]),
                 "Skill vs. LSTM (%)": round(skill_vs_lstm, 1),
                 "q99 Coverage (%)": float(q99_row["Empirical (%)"]),
+                "ACI-CQR q99 (%)": float(q99_row.get("ACI-CQR (%)", q99_row["Empirical (%)"])),
             }
         )
     return pl.DataFrame(rows)
 
 
 def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.DataFrame:
-    """Compare legacy 3-sigma meta-alerts against unadjusted and BH-FDR conformal episodes."""
+    """Compare 3-sigma meta-alerts, per-SID conformal, and pooled conformal + hub filtering."""
     rows: list[dict[str, object]] = []
     for run in runs:
         spec = run.spec
@@ -377,7 +386,13 @@ def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.Dat
         legacy_sum = summarize_meta_alerts(run.alerts, legacy_meta, test_start=test_start)
 
         test_alerts = run.alerts.filter(pl.col("Date") >= test_start)
-        p1_test_total = int((test_alerts["Priority"].cast(pl.String) == "1").sum())
+        p1_mask = np.asarray(
+            (test_alerts["Priority"].cast(pl.String) == "1").fill_null(False).to_numpy(),
+            dtype=bool,
+        )
+        p1_test_total = int(p1_mask.sum())
+        has_both_classes = 0 < p1_test_total < len(p1_mask)
+
         p1_legacy_retained = 0
         if not legacy_meta.is_empty():
             p1_rows = legacy_meta.filter(pl.col("Priority") == "1")
@@ -385,11 +400,27 @@ def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.Dat
                 p1_dates = p1_rows["Date"].explode().unique()
                 p1_legacy_retained = int(
                     test_alerts.filter(
-                        (pl.col("Priority") == "1") & pl.col("Date").is_in(p1_dates)
+                        (pl.col("Priority") == "1") & pl.col("Date").is_in(p1_dates.implode())
                     ).height
                 )
         p1_legacy_recall = (
             100.0 * p1_legacy_retained / p1_test_total if p1_test_total > 0 else 100.0
+        )
+
+        legacy_max_hosts = (
+            max(
+                (
+                    len(set(s) | set(d))
+                    for s, d in zip(
+                        legacy_meta["IPsrc"].to_list(),
+                        legacy_meta["IPdst"].to_list(),
+                        strict=True,
+                    )
+                ),
+                default=0,
+            )
+            if not legacy_meta.is_empty()
+            else 0
         )
 
         rows.append(
@@ -397,22 +428,38 @@ def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.Dat
                 "Capture": spec.name,
                 "Pipeline": "Legacy (LSTM + 3-sigma + meta-alerts)",
                 "Flagged SIDs": len(legacy_anoms),
+                "Extrapolated": 0,
+                "Risk AUROC": None,
                 "Output Units": legacy_sum.meta_alert_count,
+                "Max Hosts": legacy_max_hosts,
+                "Multi-Stage": 0,
                 "Compression (%)": round(legacy_sum.compression_ratio, 2),
                 "Priority-1 Recall (%)": round(p1_legacy_recall, 2),
             }
         )
 
-        for label, fdr_mode in (
-            (f"Conformal (unadjusted \u03b1={spec.alpha:g})", "none"),
-            (f"Conformal (BH-FDR \u03b1={spec.alpha:g})", "bh"),
-        ):
-            c_cfg = ConformalConfig(
-                alpha=spec.alpha,
-                regime_aware=spec.regime_aware,
-                combination="harmonic",
-                fdr_control=fdr_mode,
-            )
+        variants: tuple[tuple[str, ConformalConfig, bool, bool], ...] = (
+            (
+                f"Per-SID Conformal (exp-tail BH, alpha={spec.alpha:g}) + Unguarded Corr",
+                ConformalConfig(
+                    alpha=spec.alpha,
+                    regime_aware=spec.regime_aware,
+                    combination="harmonic",
+                    fdr_control="bh",
+                    calibration_mode="per_sid",
+                ),
+                False,
+                False,
+            ),
+            (
+                f"Pooled Conformal (BH + E/CUSUM, alpha={spec.alpha:g}) + Hub-Guarded Corr",
+                spec.conformal_config,
+                True,
+                True,
+            ),
+        )
+
+        for label, c_cfg, hub_guard, joint_metric in variants:
             conf = detect_conformal_anomalies(
                 run.eval_res.test_actual,
                 run.eval_res.test_forecast,
@@ -422,6 +469,14 @@ def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.Dat
                 config=c_cfg,
             )
             risk = score_alert_risk(run.alerts, sid_p_values=conf.sid_p_values, freq=run.freq)
+            test_risk = (
+                run.alerts.with_columns(risk.alias("_r"))
+                .filter(pl.col("Date") >= test_start)["_r"]
+                .to_numpy()
+            )
+            auroc_val = (
+                round(float(roc_auc_score(p1_mask, test_risk)), 4) if has_both_classes else None
+            )
             eps = correlate_episodes(
                 run.alerts,
                 risk_scores=risk,
@@ -430,6 +485,9 @@ def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.Dat
                 risk_threshold=spec.risk_threshold,
                 time_threshold=spec.time_threshold,
                 theta_seconds=spec.theta_seconds,
+                suppress_special_ips=hub_guard,
+                suppress_infra_hubs=hub_guard,
+                joint_time_cosine=joint_metric,
             )
             ep_sum = summarize_episodes(run.alerts, eps, test_start=test_start)
             rows.append(
@@ -437,7 +495,11 @@ def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.Dat
                     "Capture": spec.name,
                     "Pipeline": label,
                     "Flagged SIDs": len(conf.anomalies),
+                    "Extrapolated": conf.extrapolated_flag_count,
+                    "Risk AUROC": auroc_val,
                     "Output Units": ep_sum.episode_count,
+                    "Max Hosts": ep_sum.max_episode_hosts,
+                    "Multi-Stage": ep_sum.multi_stage_episodes,
                     "Compression (%)": round(ep_sum.compression_ratio, 2),
                     "Priority-1 Recall (%)": round(ep_sum.priority1_recall, 2),
                 }

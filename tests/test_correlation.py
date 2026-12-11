@@ -180,9 +180,14 @@ def test_correlate_episodes_separates_simultaneous_attacks_links_pivots_and_keep
 def test_risk_weights_validation() -> None:
     with pytest.raises(ValueError, match="non-negative"):
         RiskWeights(variety_1h=-0.1)
+    with pytest.raises(ValueError, match="periodicity_penalty"):
+        RiskWeights(periodicity_penalty=1.5)
+    with pytest.raises(ValueError, match="infra_penalty"):
+        RiskWeights(infra_penalty=-0.1)
     with pytest.raises(ValueError, match="positive"):
         RiskWeights(
             variety_1h=0.0,
+            peer_fan_1h=0.0,
             accumulation_1m=0.0,
             rule_level=0.0,
             rarity_1d=0.0,
@@ -233,7 +238,132 @@ def test_correlation_unsorted_rows_conformal_surprise_and_edge_cases() -> None:
 
     frame = zero_summary.to_frame()
     assert frame.columns == ["Metric", "Value"]
-    assert len(frame) == 9
+    assert len(frame) == 11
     html_repr = zero_summary._repr_html_()
     assert "<table" in html_repr
     assert "Priority-1 recall" in html_repr
+
+
+def test_periodicity_infra_damping_hub_exclusion_and_mitre_kill_chain() -> None:
+    from smart_network_sensor.correlation import (
+        detect_infrastructure_hubs,
+        is_special_infrastructure_ip,
+        map_alert_to_tactic,
+    )
+
+    assert is_special_infrastructure_ip("224.0.0.13")
+    assert is_special_infrastructure_ip("239.255.255.250")
+    assert is_special_infrastructure_ip("0.0.0.0")
+    assert is_special_infrastructure_ip("255.255.255.255")
+    assert not is_special_infrastructure_ip("10.10.1.20")
+
+    assert map_alert_to_tactic("Attempted Recon", "ET SCAN Nmap")[0] == "Reconnaissance"
+    assert map_alert_to_tactic("Web Application Attack", "WEB-IIS cmd.exe access")[0] == "Execution"
+    assert (
+        map_alert_to_tactic("Potentially Bad Traffic", "ET LATERAL SMB Admin Share Execution")[0]
+        == "Lateral Movement"
+    )
+    assert map_alert_to_tactic("A Network Trojan was detected", "Zbot C2")[0] == "Command & Control"
+
+    # Build a capture with:
+    # 1. History of 20 hosts querying public DNS 4.2.2.3:53 (auto-detected as infra hub)
+    # 2. Clockwork 30-second multicast PIM heartbeat (damped by periodicity + infra)
+    # 3. Two unrelated hosts querying 4.2.2.3:53 with P1 malware DNS (must NOT chain)
+    t0 = datetime(2026, 7, 1, 0, 0, 0)
+    rows: list[dict[str, object]] = [
+        _alert(
+            t0 + timedelta(minutes=i),
+            sid="100",
+            desc="DNS query",
+            prio="3",
+            src=f"192.168.{i + 1}.10",
+            dst="4.2.2.3",
+            pdst="53",
+            cls="Misc activity",
+        )
+        for i in range(20)
+    ]
+    # 12 clockwork 30-second PIM multicast alerts
+    rows.extend(
+        _alert(
+            t0 + timedelta(hours=1, seconds=k * 30),
+            sid="2189",
+            desc="BAD-TRAFFIC IP Proto 103 PIM",
+            prio="2",
+            src="10.0.0.254",
+            dst="224.0.0.13",
+            psrc=None,
+            pdst=None,
+            cls="Detection of a non-standard protocol or event",
+        )
+        for k in range(12)
+    )
+
+    test_start = t0 + timedelta(hours=2)
+    # Two unrelated compromised hosts querying the shared DNS hub 4.2.2.3 within 1 minute
+    rows.append(
+        _alert(
+            test_start + timedelta(seconds=10),
+            sid="9001",
+            desc="ET TROJAN Zbot Covert DNS",
+            prio="1",
+            src="192.168.50.10",
+            dst="4.2.2.3",
+            pdst="53",
+            cls="A Network Trojan was Detected",
+        )
+    )
+    rows.append(
+        _alert(
+            test_start + timedelta(seconds=25),
+            sid="9002",
+            desc="ET EXPLOIT Remote Code Execution",
+            prio="1",
+            src="192.168.50.10",
+            dst="198.51.100.5",
+            pdst="443",
+            cls="Web Application Attack",
+        )
+    )
+    rows.append(
+        _alert(
+            test_start + timedelta(seconds=40),
+            sid="9001",
+            desc="ET TROJAN Zbot Covert DNS",
+            prio="1",
+            src="192.168.99.10",
+            dst="4.2.2.3",
+            pdst="53",
+            cls="A Network Trojan was Detected",
+        )
+    )
+
+    alerts = pl.DataFrame(rows).sort("Date")
+    hubs = detect_infrastructure_hubs(alerts, before=test_start, min_peers=15)
+    assert "4.2.2.3" in hubs
+
+    risks = score_alert_risk(alerts, freq="h")
+    pim_tail_score = float(
+        alerts.with_columns(risks.alias("r")).filter(pl.col("SID") == "2189")["r"][-1]
+    )
+    assert pim_tail_score < 0.15  # Periodicity and multicast damping suppress PIM noise
+
+    # With GraphWeaver hub exclusion, 192.168.50.10 and 192.168.99.10 stay separated (2 episodes)
+    guarded = correlate_episodes(
+        alerts,
+        risk_scores=risks,
+        test_start=test_start,
+        suppress_infra_hubs=True,
+    )
+    assert len(guarded) == 2
+    assert any(int(s) >= 2 for s in guarded["stage_count"].to_list())
+
+    # Without hub exclusion, shared 4.2.2.3 merges both unrelated hosts into 1 episode
+    unguarded = correlate_episodes(
+        alerts,
+        risk_scores=risks,
+        test_start=test_start,
+        suppress_infra_hubs=False,
+        joint_time_cosine=False,
+    )
+    assert len(unguarded) == 1
