@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 544 108" width="544" height="108" role="img" aria-labelledby="sns-dark-title sns-dark-desc">
+  <title id="sns-dark-title">Smart(er) Network Sensor</title>
+  <desc id="sns-dark-desc">Turning noisy NIDS alerts into correlated attack episodes</desc>
+
+  <g transform="translate(44, 22)">
+    <path d="M 2 13 V 2 H 13" fill="none" stroke="#5C5B57" stroke-width="1.35" stroke-linecap="square"/>
+    <path d="M 63 2 H 74 V 13" fill="none" stroke="#5C5B57" stroke-width="1.35" stroke-linecap="square"/>
+    <path d="M 2 51 V 62 H 13" fill="none" stroke="#5C5B57" stroke-width="1.35" stroke-linecap="square"/>
+    <path d="M 63 62 H 74 V 51" fill="none" stroke="#5C5B57" stroke-width="1.35" stroke-linecap="square"/>
+
+    <line x1="9" y1="20" x2="67" y2="20" stroke="#383836" stroke-width="1" stroke-dasharray="2.5 2.5"/>
+
+    <g>
+      <circle cx="14" cy="14" r="2.05" fill="#2D2E2E"/>
+      <circle cx="14" cy="26" r="2.05" fill="#2D2E2E"/>
+      <circle cx="14" cy="50" r="2.05" fill="#434443"/>
+      <circle cx="26" cy="14" r="2.05" fill="#2D2E2E"/>
+      <circle cx="26" cy="26" r="2.05" fill="#2D2E2E"/>
+      <circle cx="26" cy="50" r="2.05" fill="#434443"/>
+      <circle cx="38" cy="14" r="2.05" fill="#2D2E2E"/>
+      <circle cx="38" cy="38" r="2.05" fill="#434443"/>
+      <circle cx="38" cy="50" r="2.05" fill="#2D2E2E"/>
+      <circle cx="50" cy="26" r="2.05" fill="#2D2E2E"/>
+      <circle cx="50" cy="38" r="2.05" fill="#434443"/>
+      <circle cx="50" cy="50" r="2.05" fill="#2D2E2E"/>
+      <circle cx="62" cy="14" r="2.05" fill="#2D2E2E"/>
+      <circle cx="62" cy="26" r="2.05" fill="#2D2E2E"/>
+      <circle cx="62" cy="38" r="2.05" fill="#2D2E2E"/>
+      <circle cx="62" cy="50" r="2.05" fill="#434443"/>
+    </g>
+
+    <polyline points="14,38 26,38 38,26" fill="none" stroke="#ECEAE4" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="38" y1="26" x2="50" y2="14" stroke="#F06246" stroke-width="2" stroke-linecap="round"/>
+
+    <circle cx="14" cy="38" r="2.75" fill="#ECEAE4"/>
+    <circle cx="26" cy="38" r="3.1" fill="#ECEAE4"/>
+    <circle cx="38" cy="26" r="3.35" fill="#ECEAE4"/>
+    <circle cx="50" cy="14" r="4.6" fill="#F06246"/>
+  </g>
+
+  <g transform="translate(146, 0)">
+    <text x="0" y="52.5"
+          font-family="'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', 'Roboto', 'Noto Sans', 'Liberation Sans', 'Helvetica Neue', Arial, sans-serif"
+          font-size="31.5"
+          font-weight="600"
+          letter-spacing="-0.85"
+          fill="#F2F0EB">Smart<tspan font-weight="400" fill="#858178">(er)</tspan> Network Sensor</text>
+    <text x="0.5" y="76.5"
+          font-family="'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', 'Roboto', 'Noto Sans', 'Liberation Sans', 'Helvetica Neue', Arial, sans-serif"
+          font-size="14.1"
+          font-weight="400"
+          letter-spacing="-0.04"
+          fill="#9B978E">Turning noisy NIDS alerts into correlated attack episodes</text>
+  </g>
+</svg>

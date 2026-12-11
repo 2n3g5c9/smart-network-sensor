@@ -1,5 +1,9 @@
 <div align="center">
-  <img width="512" src="./img/banner.png" alt="smart-network-sensor">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./img/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./img/banner-light.svg">
+    <img width="544" src="./img/banner-light.svg" alt="Smart(er) Network Sensor: Turning noisy NIDS alerts into correlated attack episodes">
+  </picture>
 </div>
 
 <p align="center">
