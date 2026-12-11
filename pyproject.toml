@@ -18,6 +18,14 @@ dependencies = [
     "torch>=2.15",
 ]
 
+[project.scripts]
+smart-network-sensor = "smart_network_sensor.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/2n3g5c9/smart-network-sensor"
+Repository = "https://github.com/2n3g5c9/smart-network-sensor"
+Issues = "https://github.com/2n3g5c9/smart-network-sensor/issues"
+
 [dependency-groups]
 notebooks = [
     "catppuccin-jupyterlab>=0.2.5",

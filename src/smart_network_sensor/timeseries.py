@@ -14,6 +14,7 @@ from sklearn.preprocessing import MinMaxScaler
 from smart_network_sensor._validation import (
     POLARS_FREQ,
     Frequency,
+    normalize_signature_keys,
     validate_alerts_frame,
     validate_datetime_column,
     validate_frequency,
@@ -69,7 +70,7 @@ def detect_outage_mask(
             return np.zeros(array.shape[0], dtype=bool)
 
     finite_vals = np.where(np.isfinite(array), array, 0.0)
-    is_zero = finite_vals.sum(axis=1) <= 0.0
+    is_zero = np.maximum(finite_vals, 0.0).sum(axis=1) <= 0.0
     outage = np.zeros(len(is_zero), dtype=bool)
 
     run_start = -1
@@ -193,20 +194,13 @@ def _validate_2d_scale_input(values: pl.DataFrame | NDArray[np.float64]) -> NDAr
     if array.ndim != 2 or array.shape[0] == 0 or array.shape[1] == 0:
         msg = f"values must be a non-empty 2D array, got shape {array.shape}"
         raise ValueError(msg)
+    if np.isinf(array).any():
+        msg = "values must not contain infinite values"
+        raise ValueError(msg)
     if np.isnan(array).all(axis=0).any():
         msg = "values must not contain all-NaN feature columns"
         raise ValueError(msg)
     return array
-
-
-def _normalize_sids(sids: pl.Series) -> pl.Series:
-    if sids.dtype == pl.Object:
-        return pl.Series(
-            "SID",
-            [None if v is None else str(v) for v in sids.to_list()],
-            dtype=pl.String,
-        )
-    return sids.cast(pl.String).alias("SID")
 
 
 def _group_counts(
@@ -274,7 +268,7 @@ def aggregate_by_sid(
     validate_alerts_frame(alerts, ("Date", "SID"), require_non_empty=True)
     validate_positive_int(min_periods, "min_periods")
 
-    normalized_sids = _normalize_sids(alerts["SID"])
+    normalized_sids = normalize_signature_keys(alerts)
     freq: Frequency = "D"
     grouped = _group_counts(alerts["Date"], normalized_sids, freq)
     if len(grouped) < min_periods:
@@ -330,7 +324,7 @@ def select_top_sids(
         msg = "val_ratio may only be non-zero when train_ratio is provided"
         raise ValueError(msg)
 
-    normalized_sids = _normalize_sids(alerts["SID"])
+    normalized_sids = normalize_signature_keys(alerts)
     valid = (
         pl.DataFrame({"Date": alerts["Date"], "SID": normalized_sids})
         .lazy()
@@ -579,12 +573,24 @@ def prepare_forecast_split(
         if outage_bucket_count > 0 and active_train.shape[0] > 0:
             scaler_input = active_train
             train_row_positions = row_pos.slice(0, train_end_idx).to_numpy()
-            target_is_outage = outage_mask[train_row_positions]
-            if not bool(target_is_outage.all()):
+            # Mask any training sample whose target OR lookback input window overlaps a blackout
+            outage_prefix = np.concatenate(([0], np.cumsum(outage_mask, dtype=np.int64)))
+            win_starts = np.maximum(0, train_row_positions - lookback)
+            window_has_outage = (
+                outage_prefix[train_row_positions + 1] - outage_prefix[win_starts]
+            ) > 0
+            if not bool(window_has_outage.all()):
                 train_weights = np.ascontiguousarray(
-                    np.where(target_is_outage, 0.0, 1.0),
+                    np.where(window_has_outage, 0.0, 1.0),
                     dtype=np.float64,
                 )
+            else:
+                target_is_outage = outage_mask[train_row_positions]
+                if not bool(target_is_outage.all()):
+                    train_weights = np.ascontiguousarray(
+                        np.where(target_is_outage, 0.0, 1.0),
+                        dtype=np.float64,
+                    )
         else:
             scaler_input = train_raw_slice
     else:

@@ -16,6 +16,7 @@ from smart_network_sensor._validation import (
     POLARS_FREQ,
     Frequency,
     is_missing,
+    normalize_signature_keys,
     validate_alerts_frame,
     validate_frequency,
     validate_non_negative_float,
@@ -436,7 +437,7 @@ def _compute_escalation_masks(
     by_conformal = np.zeros(len(work), dtype=bool)
     if anomalies:
         dates_s = work["Date"]
-        work_sids = work["SID"].cast(pl.String)
+        work_sids = normalize_signature_keys(work)
         has_no_nulls = dates_s.null_count() == 0
         for anom_sid, windows in anomalies.items():
             sid_str = str(anom_sid)
@@ -481,15 +482,17 @@ def score_alert_risk(
 
     w_var, w_fan, w_acc, w_lvl, w_rar, w_conf = weights.normalized()
 
+    sig_keys = normalize_signature_keys(alerts)
     prep = (
-        alerts.lazy()
+        alerts.with_columns(sig_keys.alias("_sig"))
+        .lazy()
         .with_row_index("_orig_idx")
         .sort("Date", maintain_order=True)
         .select(
             pl.col("_orig_idx"),
             pl.col("Date").dt.epoch("us").fill_null(0).alias("_us"),
             pl.col("Date").dt.truncate(POLARS_FREQ[freq]).alias("_bucket"),
-            pl.col("SID").cast(pl.String).fill_null("").alias("_sid"),
+            pl.col("_sig").fill_null("").alias("_sid"),
             pl.col("Priority").cast(pl.String).fill_null("4").alias("_prio"),
             pl.col("IPsrc").cast(pl.String).fill_null("").alias("_src"),
             pl.col("IPdst").cast(pl.String).fill_null("").alias("_dst"),
@@ -692,8 +695,10 @@ def score_alert_risk(
 
         # 2. Directed peer fan-out (bot/scanner sweep) & non-infra fan-in (distributed assault)
         if sid:
-            fan_out = len(src_sid_peers[(src, sid)]) if src else 1
-            fan_in = len(dst_sid_peers[(dst, sid)]) if (dst and not dst_infra) else 1
+            src_peers_map = src_sid_peers.get((src, sid)) if src else None
+            dst_peers_map = dst_sid_peers.get((dst, sid)) if (dst and not dst_infra) else None
+            fan_out = len(src_peers_map) if src_peers_map is not None else 1
+            fan_in = len(dst_peers_map) if dst_peers_map is not None else 1
             fan_eff = max(fan_out, fan_in)
             s_fan = 1.0 - 1.0 / (1.0 + 0.5 * math.log1p(max(0.0, float(fan_eff - 1))))
         else:
@@ -902,10 +907,11 @@ def correlate_episodes(
         if "Classification" in esc.columns
         else pl.lit("", dtype=pl.String)
     )
-    esc_prep = esc.select(
+    esc_sig = normalize_signature_keys(esc)
+    esc_prep = esc.with_columns(esc_sig.alias("_sig")).select(
         pl.col("Date"),
         pl.col("Date").dt.epoch("us").fill_null(0).alias("_us"),
-        pl.col("SID").cast(pl.String).fill_null("").alias("_sid"),
+        pl.col("_sig").fill_null("").alias("_sid"),
         cls_expr.alias("_cls"),
         pl.col("Description").cast(pl.String).alias("_desc"),
         pl.col("Priority").cast(pl.String).alias("_prio"),
@@ -994,23 +1000,29 @@ def correlate_episodes(
             comp_start[rb] = new_start
             comp_end[rb] = new_end
 
-    left_atom = 0
+    # Prune expired atoms as start_us advances so long-lived flows never pin scans
+    active_atoms: list[int] = []
     for i in range(n_atoms):
         ai = atoms[i]
-        while left_atom < i and ai.start_us - atoms[left_atom].end_us >= delta_us:
-            left_atom += 1
-        for j in range(left_atom, i):
+        emb_i = ai.embedding
+        next_active: list[int] = []
+        for j in active_atoms:
             aj = atoms[j]
             gap_us = ai.start_us - aj.end_us
             if gap_us >= delta_us:
                 continue
-            d_cos = _cosine_distance(ai.embedding, aj.embedding)
+            next_active.append(j)
+            if _find(i) == _find(j):
+                continue
+            d_cos = _cosine_distance(emb_i, aj.embedding)
             if joint_time_cosine:
                 dt_s = max(0.0, float(gap_us) / 1_000_000.0)
                 if dt_s + theta_seconds * d_cos < delta_sec:
                     _union(i, j)
             elif theta_seconds * d_cos < delta_sec:
                 _union(i, j)
+        next_active.append(i)
+        active_atoms = next_active
 
     comp_rows: dict[int, list[int]] = defaultdict(list)
     for atom_idx, atom in enumerate(atoms):

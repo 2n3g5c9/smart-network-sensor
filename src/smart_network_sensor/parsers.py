@@ -1,11 +1,14 @@
 """Parsers for raw Snort and Suricata NIDS alert captures."""
 
+import gzip
+import ipaddress
 import json
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import IO, Any, Final
 
 import polars as pl
 
@@ -44,7 +47,7 @@ type _AlertRow = tuple[
     str,
     str,
     str | None,
-    str,
+    str | None,
     str,
     str | None,
     str,
@@ -72,6 +75,17 @@ _SOTM34_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\[(?P<gid>\d+):(?P<sid>\d+):(?P<rev>\d+)\] (?P<description>.*?) "
     r"(?:\[Classification: (?P<classification>.*?)\] )?"
     r"\[Priority: (?P<priority>\d+)\].*?\s+"
+    r"(?P<ipsrc>(?:\d+\.){3}\d+)(?::(?P<psrc>\d+))? -> "
+    r"(?P<ipdst>(?:\d+\.){3}\d+)(?::(?P<pdst>\d+))?$"
+)
+
+_SOTM34_FULL_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?P<month>\w{3})\s+(?P<day>\d{1,2})\s+"
+    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2}) bastion snort: "
+    r"\[(?P<gid>\d+):(?P<sid>\d+):(?P<rev>\d+)\] (?P<description>.*?)\s+"
+    r"(?:\[Classification: (?P<classification>.*?)\]\s+)?"
+    r"(?:\[Priority: (?P<priority>\d+)\]:?\s+)?"
+    r"\{[^}]+\}\s+"
     r"(?P<ipsrc>(?:\d+\.){3}\d+)(?::(?P<psrc>\d+))? -> "
     r"(?P<ipdst>(?:\d+\.){3}\d+)(?::(?P<pdst>\d+))?$"
 )
@@ -204,13 +218,50 @@ def _opt_str(value: object) -> str | None:
     return text if text else None
 
 
+@contextmanager
+def _open_text_file(file_path: Path) -> Generator[IO[str]]:
+    """Open a plain-text or gzipped log file as UTF-8 text."""
+    with file_path.open("rb") as probe:
+        magic = probe.read(2)
+    if magic == b"\x1f\x8b":
+        with gzip.open(file_path, "rt", encoding="utf-8", errors="replace") as gz_handle:
+            yield gz_handle
+    else:
+        with file_path.open("r", encoding="utf-8", errors="replace") as txt_handle:
+            yield txt_handle
+
+
 def _split_ap(ap: object) -> tuple[str | None, str | None]:
     text = _opt_str(ap)
     if text is None:
         return None, None
-    if ":" in text and text.count(":") == 1:
+    # Bracketed IPv6 endpoint: "[2001:db8::1]:443" or "[2001:db8::1]"
+    if text.startswith("["):
+        close_idx = text.find("]")
+        if close_idx > 1:
+            host = text[1:close_idx].strip() or None
+            rest = text[close_idx + 1 :]
+            if rest.startswith(":"):
+                port = rest[1:]
+                return host, (port if port.isdigit() else None)
+            return host, None
+    # Standard IPv4:port
+    if text.count(":") == 1:
         host, port = text.rsplit(":", 1)
         return (host or None), (port if port.isdigit() else None)
+    # Bare IPv6 address vs. unbracketed full IPv6:port
+    if ":" in text:
+        try:
+            ipaddress.ip_address(text)
+            return text, None
+        except ValueError:
+            host, port = text.rsplit(":", 1)
+            if port.isdigit():
+                try:
+                    ipaddress.ip_address(host)
+                    return host, port
+                except ValueError:
+                    pass
     return text, None
 
 
@@ -230,15 +281,29 @@ def _extract_row(matched: re.Match[str], parsed_date: datetime) -> _AlertRow:
     )
 
 
-def parse_sotm34(path: Path | str, *, default_year: int = 2005) -> pl.DataFrame:
-    """Parse syslog-prefixed Snort alerts from Scan of the Month 34."""
+def parse_sotm34(
+    path: Path | str,
+    *,
+    default_year: int = 2005,
+    include_preprocessors: bool = False,
+) -> pl.DataFrame:
+    """Parse syslog-prefixed Snort alerts from Scan of the Month 34.
+
+    By default only prioritized signature alerts (with ``[Priority: N]``) are included.
+    Set ``include_preprocessors=True`` to also ingest Snort preprocessor and Spade
+    anomaly alerts that omit ``[Priority: N]`` (stored with ``Priority=None``).
+    """
     _validate_year(default_year)
+    if not isinstance(include_preprocessors, bool):
+        msg = f"include_preprocessors must be a bool, got {include_preprocessors!r}"
+        raise ValueError(msg)
     file_path = Path(path)
+    pattern = _SOTM34_FULL_PATTERN if include_preprocessors else _SOTM34_PATTERN
     rows: list[_AlertRow] = []
 
-    with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+    with _open_text_file(file_path) as handle:
         for line in handle:
-            matched = _SOTM34_PATTERN.match(line.rstrip())
+            matched = pattern.match(line.rstrip())
             if matched is None:
                 continue
             parsed_date = _parse_syslog_date(matched, default_year)
@@ -258,7 +323,7 @@ def parse_threatglass(path: Path | str, *, default_year: int = 2020) -> pl.DataF
     file_path = Path(path)
     rows: list[_AlertRow] = []
 
-    with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+    with _open_text_file(file_path) as handle:
         for line in handle:
             matched = _THREATGLASS_PATTERN.match(line.rstrip())
             if matched is None:
@@ -277,7 +342,7 @@ def parse_usma_cdx(path: Path | str, *, default_year: int = 2009) -> pl.DataFram
     file_path = Path(path)
     rows: list[_AlertRow] = []
 
-    with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+    with _open_text_file(file_path) as handle:
         for block in _iter_alert_blocks(handle):
             matched = _USMA_SNORT_PATTERN.match(block)
             if matched is None:
@@ -291,7 +356,7 @@ def parse_usma_cdx(path: Path | str, *, default_year: int = 2009) -> pl.DataFram
 
 
 def _iter_jsonl_dicts(file_path: Path) -> Iterator[dict[str, Any]]:
-    with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+    with _open_text_file(file_path) as handle:
         for raw_line in handle:
             stripped = raw_line.strip()
             if not stripped:

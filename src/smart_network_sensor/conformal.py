@@ -237,10 +237,10 @@ def _exact_chi2_even_sf(stat: float, n_features: int) -> float:
     if stat <= 0.0:
         return 1.0
     half_x = 0.5 * stat
-    if half_x > 700.0:
+    if half_x > 700.0 and half_x > float(n_features) * 4.0:
         return 0.0
     log_term = -half_x
-    total = math.exp(log_term)
+    total = math.exp(log_term) if log_term > -745.0 else 0.0
     for r in range(1, n_features):
         log_term += math.log(half_x) - math.log(r)
         if log_term > -745.0:
@@ -272,11 +272,8 @@ def _combine_global_pvalues(
         return np.ascontiguousarray(np.clip(raw_hmp * factor, 0.0, 1.0), dtype=np.float64)
 
     stats = -2.0 * np.sum(np.log(clamped), axis=1)
-    active_counts = np.sum(p_matrix < 1.0 - 1e-12, axis=1)
     combined = [
-        1.0
-        if int(active_counts[row_idx]) == 0
-        else _exact_chi2_even_sf(float(stats[row_idx]), int(active_counts[row_idx]))
+        1.0 if float(stats[row_idx]) <= 0.0 else _exact_chi2_even_sf(float(stats[row_idx]), n_cols)
         for row_idx in range(n_rows)
     ]
     return np.ascontiguousarray(combined, dtype=np.float64)
@@ -463,32 +460,31 @@ def _run_pooled_calibration(
         exact_floor = 1.0 / (w_sum + 1.0)
         floor_matrix[row_idx, :] = exact_floor
 
-        order = np.argsort(flat_scores, kind="mergesort")
-        s_sorted = flat_scores[order]
-        w_sorted = flat_weights[order]
-        rev_cum_w = np.cumsum(w_sorted[::-1])[::-1]
+        pos_mask = flat_scores > 0.0
+        pos_scores = flat_scores[pos_mask]
+        pos_weights = flat_weights[pos_mask]
 
-        g_cal_wsum = float(
-            np.dot(
-                flat_weights,
-                _e_transform_array(flat_scores, baseline=config.e_baseline, power=config.e_power),
-            )
-        )
+        # Non-positive calibration scores map to e_baseline, so np.power only runs on positive tail
+        g_cal_wsum = config.e_baseline * w_sum
+        if pos_scores.size > 0:
+            g_cal_wsum += float(np.dot(pos_weights, np.power(pos_scores, config.e_power)))
+
         g_test = _e_transform_array(row_test, baseline=config.e_baseline, power=config.e_power)
+        e_matrix[row_idx, :] = (w_sum + 1.0) * g_test / (g_test + g_cal_wsum)
 
-        for col_idx in range(n_sids):
-            sc = float(row_test[col_idx])
-            if not math.isfinite(sc) or sc <= 0.0:
-                pval = 1.0
+        test_pos_indices = np.flatnonzero(np.isfinite(row_test) & (row_test > 0.0))
+        if test_pos_indices.size > 0:
+            if pos_scores.size > 0:
+                order = np.argsort(pos_scores, kind="mergesort")
+                s_sorted = pos_scores[order]
+                rev_cum_w = np.cumsum(pos_weights[order][::-1])[::-1]
+                for col_idx in test_pos_indices:
+                    sc = float(row_test[col_idx])
+                    pos = int(np.searchsorted(s_sorted, sc, side="left"))
+                    exceed_w = float(rev_cum_w[pos]) if pos < len(rev_cum_w) else 0.0
+                    p_matrix[row_idx, col_idx] = min(1.0, (1.0 + exceed_w) / (w_sum + 1.0))
             else:
-                pos = int(np.searchsorted(s_sorted, sc, side="left"))
-                exceed_w = float(rev_cum_w[pos]) if pos < len(rev_cum_w) else 0.0
-                pval = min(1.0, (1.0 + exceed_w) / (w_sum + 1.0))
-
-            gk = float(g_test[col_idx])
-            eval_s = (w_sum + 1.0) * gk / (gk + g_cal_wsum)
-            p_matrix[row_idx, col_idx] = pval
-            e_matrix[row_idx, col_idx] = eval_s
+                p_matrix[row_idx, test_pos_indices] = exact_floor
 
         # Skip calibration updates on anomalous buckets and mask extreme single-SID spikes
         # so attacks do not push thresholds up while normal upper-tail points still update.

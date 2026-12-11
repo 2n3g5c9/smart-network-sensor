@@ -299,8 +299,13 @@ def fit_capture_runs(
 
         lstm_train_x = np.ascontiguousarray(mm_sup[train_mask, :-n_feat].reshape((-1, 1, n_feat)))
         lstm_train_y = np.ascontiguousarray(mm_sup[train_mask, -n_feat:])
-        lstm_val_x = np.ascontiguousarray(mm_sup[val_mask, :-n_feat].reshape((-1, 1, n_feat)))
-        lstm_val_y = np.ascontiguousarray(mm_sup[val_mask, -n_feat:])
+        has_val = bool(val_mask.any())
+        lstm_val_x = (
+            np.ascontiguousarray(mm_sup[val_mask, :-n_feat].reshape((-1, 1, n_feat)))
+            if has_val
+            else None
+        )
+        lstm_val_y = np.ascontiguousarray(mm_sup[val_mask, -n_feat:]) if has_val else None
         lstm_test_x = np.ascontiguousarray(mm_sup[test_mask, :-n_feat].reshape((-1, 1, n_feat)))
 
         lstm_res = train_forecaster(
@@ -338,6 +343,19 @@ def fit_capture_runs(
 
 def summarize_forecast_benchmark(runs: Sequence[CaptureBenchmarkRun]) -> pl.DataFrame:
     """Build a table of test RMSE and tail-coverage metrics across captures."""
+    schema: dict[str, pl.DataType] = {
+        "Capture": pl.String(),
+        "Freq": pl.String(),
+        "Quantile RMSE": pl.Float64(),
+        "LSTM RMSE": pl.Float64(),
+        "Persistence RMSE": pl.Float64(),
+        "Train Median RMSE": pl.Float64(),
+        "Skill vs. LSTM (%)": pl.Float64(),
+        "q99 Coverage (%)": pl.Float64(),
+        "ACI-CQR q99 (%)": pl.Float64(),
+    }
+    if not runs:
+        return pl.DataFrame(schema=schema)
     rows: list[dict[str, object]] = []
     for run in runs:
         rmse_by_model = dict(
@@ -366,11 +384,25 @@ def summarize_forecast_benchmark(runs: Sequence[CaptureBenchmarkRun]) -> pl.Data
                 "ACI-CQR q99 (%)": float(q99_row.get("ACI-CQR (%)", q99_row["Empirical (%)"])),
             }
         )
-    return pl.DataFrame(rows)
+    return pl.DataFrame(rows, schema=schema)
 
 
 def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.DataFrame:
     """Compare 3-sigma meta-alerts, per-SID conformal, and pooled conformal + hub filtering."""
+    schema: dict[str, pl.DataType] = {
+        "Capture": pl.String(),
+        "Pipeline": pl.String(),
+        "Flagged SIDs": pl.Int64(),
+        "Extrapolated": pl.Int64(),
+        "Risk AUROC": pl.Float64(),
+        "Output Units": pl.Int64(),
+        "Max Hosts": pl.Int64(),
+        "Multi-Stage": pl.Int64(),
+        "Compression (%)": pl.Float64(),
+        "Priority-1 Recall (%)": pl.Float64(),
+    }
+    if not runs:
+        return pl.DataFrame(schema=schema)
     rows: list[dict[str, object]] = []
     for run in runs:
         spec = run.spec
@@ -396,7 +428,8 @@ def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.Dat
                 p1_dates = p1_rows["Date"].explode().unique()
                 p1_legacy_retained = int(
                     test_alerts.filter(
-                        (pl.col("Priority") == "1") & pl.col("Date").is_in(p1_dates.implode())
+                        (pl.col("Priority").cast(pl.String) == "1")
+                        & pl.col("Date").is_in(p1_dates.implode())
                     ).height
                 )
         p1_legacy_recall = (
@@ -500,4 +533,4 @@ def evaluate_correlation_ablation(runs: Sequence[CaptureBenchmarkRun]) -> pl.Dat
                     "Priority-1 Recall (%)": round(ep_sum.priority1_recall, 2),
                 }
             )
-    return pl.DataFrame(rows)
+    return pl.DataFrame(rows, schema=schema)

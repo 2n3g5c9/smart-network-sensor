@@ -17,7 +17,7 @@
 # %% [markdown]
 # # USMA CDX Network
 #
-# NSA Snort full-alert capture from the **USMA Cyber Defense Exercise (CDX)** (25,742 multi-line alerts over 93 hours, 644 unique SIDs).
+# NSA Snort full-alert capture from the **USMA Cyber Defense Exercise (CDX)** (25,742 multi-line alerts over 93 hours, 649 unique `GID:SID` signatures).
 # Because the capture is under four days long, we use a 25% validation split (~20 hours) so both daytime (`08-19h`) and nighttime (`20-07h`) conformal buffers have enough samples.
 
 # %% jupyter={"source_hidden": true}
@@ -318,7 +318,7 @@ plotting.plot_episodes_overview(
 plt.show()
 
 # %% [markdown]
-# ### Top correlated episodes
+# ### Correlated episodes
 
 # %%
 reporting.render_table(
@@ -339,5 +339,5 @@ summary
 # %% [markdown]
 # ## 6. Notes
 # - With only 20 validation hours (11 daytime, 9 nighttime), the pooled BH rank floor $1/(m_{\text{regime}} \cdot K + 1) \le \alpha/K$ requires $m_{\text{regime}} \ge 1/\alpha = 50$ buckets per regime, so finite-sample pooled conformal abstains (`0` flags) rather than extrapolating tail p-values.
-# - In the 25-hour test split, `45.4%` of alerts (`1,607 / 3,539`) are periodic 29.55-second PIM multicast hellos (`224.0.0.13`, `CV=0.01`), while `91%` of Priority-1 alerts (`438`) are single-SID distributed ClamAV SMTP alerts (`189` sources targeting `7.204.241.161`). Periodicity and multicast damping drop PIM scores to `~0.07`, while peer fan-in brings RBA to `0.8709` AUROC, `0.5094` AUPRC, and `90.0%` risk-only P1 recall without the P1 floor.
+# - In the 25-hour test split, `45.4%` of alerts (`1,607 / 3,539`) are periodic 29.55-second PIM multicast hellos (`224.0.0.13`, `CV=0.01`), while `91%` of Priority-1 alerts (`438`) are single-SID distributed ClamAV SMTP alerts (`189` sources targeting `7.204.241.161`). Periodicity and multicast damping drop PIM scores to `~0.07`, while peer fan-in brings RBA to `0.8713` AUROC, `0.5017` AUPRC, and `90.0%` risk-only P1 recall without the P1 floor.
 # - Time-Cosine correlation compresses 3,539 test alerts into 18 episodes (`99.49%` reduction, 9 multi-stage `Recon -> Execution` waves, `100%` P1 recall) covering `WEB-PHP admin.php`, Poison Null Byte, SQLi, IIS `cmd.exe`, and ClamAV SMTP alerts.

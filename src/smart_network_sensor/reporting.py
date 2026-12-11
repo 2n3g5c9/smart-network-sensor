@@ -12,9 +12,19 @@ import polars as pl
 from numpy.typing import NDArray
 from sklearn.metrics import average_precision_score, roc_auc_score
 
+from smart_network_sensor._theme import (
+    DARK_THEME_COLORS,
+    THEME_COLORS,
+    ThemeName,
+    get_active_theme,
+    theme_colors,
+    validate_theme,
+)
 from smart_network_sensor._validation import (
     Frequency,
+    normalize_signature_keys,
     truncate_text,
+    validate_non_negative_float,
     validate_positive_int,
     with_date_column,
 )
@@ -33,7 +43,6 @@ from smart_network_sensor.model import (
     compute_rmse,
     predict_quantile_forecaster,
 )
-from smart_network_sensor.plotting import THEME_COLORS
 from smart_network_sensor.timeseries import ArcsinhScaler, SupervisedSplit
 
 type TableAlign = Literal["left", "right", "center"]
@@ -48,6 +57,19 @@ PRIORITY_BADGE_STYLES: Final[dict[str, tuple[str, str]]] = {
     "3": (THEME_COLORS["primary_soft"], THEME_COLORS["primary"]),
     "4": (THEME_COLORS["track"], THEME_COLORS["slate"]),
 }
+
+_DARK_PRIORITY_BADGE_STYLES: Final[dict[str, tuple[str, str]]] = {
+    "1": (DARK_THEME_COLORS["danger_soft"], DARK_THEME_COLORS["danger"]),
+    "2": (DARK_THEME_COLORS["amber_soft"], DARK_THEME_COLORS["amber"]),
+    "3": (DARK_THEME_COLORS["primary_soft"], DARK_THEME_COLORS["primary"]),
+    "4": (DARK_THEME_COLORS["track"], DARK_THEME_COLORS["slate"]),
+}
+
+
+def priority_badge_styles(theme: ThemeName | None = None) -> dict[str, tuple[str, str]]:
+    """Return ``(background, foreground)`` badge color pairs for priorities ``'1'``..``'4'``."""
+    resolved = get_active_theme() if theme is None else validate_theme(theme)
+    return dict(_DARK_PRIORITY_BADGE_STYLES if resolved == "dark" else PRIORITY_BADGE_STYLES)
 
 
 def format_priority_badge(value: Any) -> str:
@@ -97,6 +119,7 @@ class HtmlTable:
     badge_columns: Mapping[str, Mapping[str, tuple[str, str]]] = field(default_factory=dict)
     wrap_columns: frozenset[str] = frozenset()
     key_column: str | None = None
+    theme: ThemeName | None = None
 
     def _column_alignment(self, col: str) -> TableAlign:
         if col in self.align:
@@ -109,15 +132,18 @@ class HtmlTable:
 
     def to_html(self) -> str:
         """Render the table as inline-styled HTML compatible with JupyterLab and GitHub."""
+        resolved_theme = get_active_theme() if self.theme is None else validate_theme(self.theme)
+        c = theme_colors(resolved_theme)
+
         header_parts: list[str] = []
         if self.title:
             header_parts.append(
-                f"<div style='font-size:14px;font-weight:700;color:{THEME_COLORS['ink']};"
+                f"<div style='font-size:14px;font-weight:700;color:{c['ink']};"
                 f"line-height:1.3;margin-bottom:2px'>{html.escape(self.title)}</div>"
             )
         if self.subtitle:
             header_parts.append(
-                f"<div style='font-size:12px;color:{THEME_COLORS['muted']};"
+                f"<div style='font-size:12px;color:{c['muted']};"
                 f"line-height:1.35;margin-bottom:8px'>{html.escape(self.subtitle)}</div>"
             )
 
@@ -125,13 +151,13 @@ class HtmlTable:
         alignments = {col: self._column_alignment(col) for col in cols}
         thead_cells = [
             f"<th align='{alignments[col]}' style='text-align:{alignments[col]};"
-            f"padding:7px 12px;font-size:11.5px;font-weight:600;color:{THEME_COLORS['slate']};"
+            f"padding:7px 12px;font-size:11.5px;font-weight:600;color:{c['slate']};"
             f"white-space:nowrap'>{html.escape(self.column_labels.get(col, col))}</th>"
             for col in cols
         ]
         thead_html = (
-            f"<thead><tr style='background:{THEME_COLORS['surface']};"
-            f"border-bottom:2px solid {THEME_COLORS['spine']}'>"
+            f"<thead><tr style='background:{c['surface']};"
+            f"border-bottom:2px solid {c['spine']}'>"
             f"{''.join(thead_cells)}</tr></thead>"
         )
 
@@ -141,17 +167,17 @@ class HtmlTable:
             colspan = max(1, len(cols))
             body_rows.append(
                 f"<tr><td colspan='{colspan}' style='padding:10px 12px;"
-                f"color:{THEME_COLORS['muted']};font-style:italic'>No records to display.</td></tr>"
+                f"color:{c['muted']};font-style:italic'>No records to display.</td></tr>"
             )
         else:
             for row_idx, row_vals in enumerate(self.frame.iter_rows()):
                 is_hl = row_idx in highlight_set
                 if is_hl:
-                    row_bg = THEME_COLORS["highlight"]
+                    row_bg = c["highlight"]
                 elif row_idx % 2 == 1:
-                    row_bg = THEME_COLORS["surface"]
+                    row_bg = c["surface"]
                 else:
-                    row_bg = THEME_COLORS["canvas"]
+                    row_bg = c["canvas"]
                 row_weight = "600" if is_hl else "400"
                 row_cells: list[str] = []
                 for col, val in zip(cols, row_vals, strict=True):
@@ -168,15 +194,17 @@ class HtmlTable:
                         if is_wrap
                         else "white-space:nowrap"
                     )
-                    text_color = (
-                        THEME_COLORS["muted"]
-                        if is_missing
-                        else (THEME_COLORS["slate"] if is_key else THEME_COLORS["ink"])
-                    )
+                    text_color = c["muted"] if is_missing else (c["slate"] if is_key else c["ink"])
                     cell_weight = "600" if (is_key or is_hl) else row_weight
 
                     raw_key = "" if val is None else str(val).strip()
                     badge_map = self.badge_columns.get(col)
+                    if (
+                        badge_map is not None
+                        and resolved_theme == "dark"
+                        and badge_map == PRIORITY_BADGE_STYLES
+                    ):
+                        badge_map = _DARK_PRIORITY_BADGE_STYLES
                     if badge_map is not None and raw_key in badge_map:
                         bg_color, fg_color = badge_map[raw_key]
                         inner_html = (
@@ -194,7 +222,7 @@ class HtmlTable:
                         f"padding:7px 12px;font-weight:{cell_weight};color:{text_color};"
                         f"{ws_style}'>{inner_html}</{tag}>"
                     )
-                grid_color = THEME_COLORS["grid"]
+                grid_color = c["grid"]
                 body_rows.append(
                     f"<tr style='background:{row_bg};border-bottom:1px solid {grid_color}'>"
                     f"{''.join(row_cells)}</tr>"
@@ -202,8 +230,10 @@ class HtmlTable:
 
         min_width = "100%" if len(cols) >= 7 else "480px"
         return (
-            f"<div style='margin:8px 0 14px 0;font-family:{_TABLE_FONT_STACK};"
-            f"color:{THEME_COLORS['ink']};max-width:100%;overflow-x:auto'>"
+            f"<div style='margin:8px 0 14px 0;padding:12px 14px;border-radius:8px;"
+            f"background:{c['canvas']};border:1px solid {c['grid']};"
+            f"font-family:{_TABLE_FONT_STACK};color:{c['ink']};"
+            f"max-width:100%;overflow-x:auto'>"
             f"{''.join(header_parts)}"
             f"<table style='border-collapse:collapse;min-width:{min_width};"
             f"font-size:12.5px;line-height:1.45;font-variant-numeric:tabular-nums'>"
@@ -230,8 +260,11 @@ def render_table(
     badge_columns: Mapping[str, Mapping[str, tuple[str, str]]] | None = None,
     wrap_columns: Collection[str] | None = None,
     key_column: str | None = None,
+    theme: ThemeName | None = None,
 ) -> HtmlTable:
     """Wrap a Polars DataFrame as an HTML table for notebook display."""
+    if theme is not None:
+        validate_theme(theme)
     return HtmlTable(
         frame=frame,
         title=title,
@@ -243,6 +276,7 @@ def render_table(
         badge_columns={k: dict(v) for k, v in badge_columns.items()} if badge_columns else {},
         wrap_columns=frozenset(wrap_columns) if wrap_columns else frozenset(),
         key_column=key_column,
+        theme=theme,
     )
 
 
@@ -275,22 +309,22 @@ def _format_duration(delta: timedelta) -> str:
 
 
 def build_sid_labels(alerts: pl.DataFrame, *, max_len: int = 42) -> dict[str, str]:
-    """Map each SID to a concise human-readable label ``'SID <id>: <description>'``."""
+    """Map each canonical signature key to ``'SID <key>: <description>'``."""
     validate_positive_int(max_len, "max_len")
     if alerts.is_empty() or "SID" not in alerts.columns:
         return {}
+    sig_keys = normalize_signature_keys(alerts)
     if "Description" not in alerts.columns:
-        return {
-            str(sid): f"SID {sid}"
-            for sid in alerts["SID"].cast(pl.String).drop_nulls().unique().to_list()
-        }
+        return {str(sid): f"SID {sid}" for sid in sig_keys.drop_nulls().unique().to_list()}
 
     ranked = (
-        alerts.lazy()
-        .select(
-            pl.col("SID").cast(pl.String).alias("SID"),
-            pl.col("Description").cast(pl.String).alias("Description"),
+        pl.DataFrame(
+            {
+                "SID": sig_keys,
+                "Description": alerts["Description"].cast(pl.String),
+            }
         )
+        .lazy()
         .filter(pl.col("SID").is_not_null())
         .group_by("SID", "Description")
         .agg(pl.len().alias("_n"))
@@ -347,7 +381,7 @@ def summarize_capture(
         duration_text = "-"
 
     n_alerts = len(alerts)
-    n_sids = int(alerts["SID"].cast(pl.String).drop_nulls().n_unique())
+    n_sids = int(normalize_signature_keys(alerts).drop_nulls().n_unique())
 
     sid_cols = [col for col in grouped_df.columns if col != "Date"]
     n_buckets = len(grouped_df)
@@ -459,17 +493,18 @@ def top_sids_table(
         return pl.DataFrame(schema=schema)
 
     total = float(len(subset))
+    sig_keys = normalize_signature_keys(subset)
     return (
-        subset.lazy()
+        subset.with_columns(sig_keys.alias("SID"))
+        .lazy()
         .with_columns(
-            pl.col("SID").cast(pl.String).alias("SID"),
-            pl.col("Priority").cast(pl.String).fill_null("-").alias("Priority"),
-            pl.col("Description").cast(pl.String).fill_null("-").alias("Description"),
+            pl.col("Priority").cast(pl.String).alias("Priority"),
+            pl.col("Description").cast(pl.String).alias("Description"),
         )
         .group_by("SID")
         .agg(
-            pl.col("Priority").min().alias("Priority"),
-            pl.col("Description").drop_nulls().first().alias("Description"),
+            pl.col("Priority").drop_nulls().min().fill_null("-").alias("Priority"),
+            pl.col("Description").drop_nulls().first().fill_null("-").alias("Description"),
             pl.len().cast(pl.Int64).alias("Alerts"),
             (100.0 * pl.len() / total).round(2).alias("Share (%)"),
             pl.col("IPsrc").drop_nulls().n_unique().cast(pl.Int64).alias("Unique Sources"),
@@ -755,6 +790,11 @@ def summarize_escalation(
     priority1_floor: float = 0.0,
 ) -> pl.DataFrame:
     """Break down test-horizon alert escalations by trigger source."""
+    validate_non_negative_float(risk_threshold, "risk_threshold")
+    validate_non_negative_float(priority1_floor, "priority1_floor")
+    if len(risk_scores) != len(alerts):
+        msg = f"Length mismatch between alerts ({len(alerts)}) and risk_scores ({len(risk_scores)})"
+        raise ValueError(msg)
     empty_schema: dict[str, pl.DataType] = {
         "Trigger": pl.String(),
         "Alerts": pl.Int64(),
@@ -885,6 +925,7 @@ def summarize_risk_quality(
     alerts: pl.DataFrame,
     *,
     risk_scores: pl.Series,
+    behavioral_scores: pl.Series | None = None,
     sid_p_values: pl.DataFrame | None = None,
     freq: Frequency = "h",
     test_start: datetime | None = None,
@@ -897,21 +938,40 @@ def summarize_risk_quality(
     (Arp et al., USENIX Security 2022; Uetz et al., CATS 2026) and lists
     infrastructure hubs excluded from episode linking.
     """
+    validate_non_negative_float(risk_threshold, "risk_threshold")
+    if len(risk_scores) != len(alerts):
+        msg = f"Length mismatch between alerts ({len(alerts)}) and risk_scores ({len(risk_scores)})"
+        raise ValueError(msg)
+    if behavioral_scores is not None and len(behavioral_scores) != len(alerts):
+        msg = (
+            f"Length mismatch between alerts ({len(alerts)}) "
+            f"and behavioral_scores ({len(behavioral_scores)})"
+        )
+        raise ValueError(msg)
     if alerts.is_empty():
         return pl.DataFrame(schema={"Metric": pl.String(), "Value": pl.String()})
 
     resolved_weights = RiskWeights() if weights is None else weights
-    behav_scores = score_alert_risk(
-        alerts,
-        sid_p_values=sid_p_values,
-        freq=freq,
-        weights=replace(resolved_weights, rule_level=0.0),
+    behav_weight_sum = (
+        resolved_weights.variety_1h
+        + resolved_weights.peer_fan_1h
+        + resolved_weights.accumulation_1m
+        + resolved_weights.rarity_1d
+        + resolved_weights.conformal_surprise
     )
+    resolved_behav: pl.Series | None = behavioral_scores
+    if resolved_behav is None and behav_weight_sum > 0.0:
+        resolved_behav = score_alert_risk(
+            alerts,
+            sid_p_values=sid_p_values,
+            freq=freq,
+            weights=replace(resolved_weights, rule_level=0.0),
+        )
 
-    work = alerts.with_columns(
-        risk_scores.cast(pl.Float64).alias("_risk"),
-        behav_scores.cast(pl.Float64).alias("_behav"),
-    )
+    work_cols: list[pl.Expr | pl.Series] = [risk_scores.cast(pl.Float64).alias("_risk")]
+    if resolved_behav is not None:
+        work_cols.append(resolved_behav.cast(pl.Float64).alias("_behav"))
+    work = alerts.with_columns(work_cols)
     if test_start is not None:
         work = work.filter(pl.col("Date") >= test_start)
     if work.is_empty():
@@ -921,7 +981,6 @@ def summarize_risk_quality(
         (work["Priority"].cast(pl.String) == "1").fill_null(False).to_numpy(), dtype=bool
     )
     r_vals = np.asarray(work["_risk"].to_numpy(), dtype=np.float64)
-    b_vals = np.asarray(work["_behav"].to_numpy(), dtype=np.float64)
 
     n_total = len(p1_mask)
     n_p1 = int(p1_mask.sum())
@@ -933,7 +992,11 @@ def summarize_risk_quality(
     if n_p1 > 0 and n_non_p1 > 0:
         full_auroc = float(roc_auc_score(p1_mask, r_vals))
         full_auprc = float(average_precision_score(p1_mask, r_vals))
-        behav_auroc = float(roc_auc_score(p1_mask, b_vals))
+        if resolved_behav is not None:
+            b_vals = np.asarray(work["_behav"].to_numpy(), dtype=np.float64)
+            behav_txt = f"{float(roc_auc_score(p1_mask, b_vals)):.4f}"
+        else:
+            behav_txt = "N/A (rule_level=100%)"
         p1_risk_only = 100.0 * float((r_vals[p1_mask] >= risk_threshold).mean())
         non_p1_esc = 100.0 * float((r_vals[~p1_mask] >= risk_threshold).mean())
 
@@ -945,7 +1008,7 @@ def summarize_risk_quality(
         rows.extend(
             [
                 ("RBA AUROC / AUPRC (no P1 floor)", f"{full_auroc:.4f} / {full_auprc:.4f}"),
-                ("Behavioral-only AUROC (rule_level=0)", f"{behav_auroc:.4f}"),
+                ("Behavioral-only AUROC (rule_level=0)", behav_txt),
                 (
                     f"Risk-only escalation (risk >= {risk_threshold:.2f})",
                     f"{p1_risk_only:.1f}% P1 recall vs. {non_p1_esc:.1f}% non-P1 escalation",

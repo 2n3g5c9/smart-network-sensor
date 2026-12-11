@@ -71,9 +71,15 @@ Open any notebook under `notebooks/`:
 - [notebooks/USMA_CDX_Network.ipynb](./notebooks/USMA_CDX_Network.ipynb) ([`.py`](./notebooks/USMA_CDX_Network.py))
 - [notebooks/Benchmark_and_Modern_Formats.ipynb](./notebooks/Benchmark_and_Modern_Formats.ipynb) ([`.py`](./notebooks/Benchmark_and_Modern_Formats.py)): cross-dataset comparisons and Suricata EVE / Snort 3 JSON examples
 
+You can also run the CLI directly on a Snort or Suricata log (plain text or `.gz`):
+
+```bash
+uv run smart-network-sensor data/examples/suricata_eve.jsonl --format suricata --top 10
+```
+
 ## 🔧 Development
 
-The package code lives in [`src/smart_network_sensor/`](./src/smart_network_sensor): log parsers (Snort 2, Suricata EVE, Snort 3 `alert_json`), time-series aggregation and scaling, PyTorch forecasters (Huber-quantile with ACI-CQR and LSTM), conformal anomaly detection, risk scoring and episode correlation, reporting, and plotting.
+The package code lives in [`src/smart_network_sensor/`](./src/smart_network_sensor): log parsers (Snort 2, Suricata EVE, Snort 3 `alert_json`), time-series aggregation and scaling, PyTorch forecasters (Huber-quantile with ACI-CQR and LSTM), conformal anomaly detection, risk scoring and episode correlation, reporting, plotting, and the CLI.
 
 Notebooks are paired with `py:percent` Python files via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` and `notebooks/*.ipynb`) so diffs stay readable while outputs still render on GitHub. Edit either side and sync pairs with `just sync`.
 

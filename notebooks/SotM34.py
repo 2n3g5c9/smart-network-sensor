@@ -179,7 +179,7 @@ reporting.render_table(
 
 # %% [markdown]
 # ### Quantile coverage
-# Because most hourly buckets are zero, raw `q50` coverage is high (`90.11%`); checking **Non-Zero (%)** alongside **ACI-CQR (%)** gives a clearer picture on active hours. Masking the 226-hour outage gives `98.95%` raw `q99` coverage (`93.59%` on non-zero buckets), and online ACI-CQR brings it to `99.04%`.
+# Because most hourly buckets are zero, raw `q50` coverage is high (`90.18%`); checking **Non-Zero (%)** alongside **ACI-CQR (%)** gives a clearer picture on active hours. Masking both the outage hours and the recovery windows whose lookback overlaps the outage gives `98.75%` raw `q99` coverage (`92.42%` on non-zero buckets), and online ACI-CQR brings it to `99.02%`.
 
 # %%
 reporting.render_table(
@@ -342,6 +342,6 @@ summary
 
 # %% [markdown]
 # ## 6. Notes
-# - Masking the 226-hour logging outage (`2005-03-01` to `2005-03-11`) inside the training split brings test RMSE to `5.553` (+21.4% over persistence) with `98.95%` raw `q99` coverage (`99.04%` after ACI-CQR).
-# - Pooled diurnal calibration flags 7 of 50 SIDs using exact finite-sample ranks (`0` extrapolated flags), with `1 / 281` sensor-wide e-value hours and `3 / 281` CUSUM hours (peak `M = 103.67`).
-# - Without the Priority-1 floor, risk scoring reaches `0.9769` P1 AUROC (`0.9407` with `rule_level=0`, `87.9%` risk-only P1 recall vs. `3.4%` non-P1 escalation). Episode correlation compresses 19,774 test alerts into 81 episodes (`99.59%` reduction, 17 multi-stage, `100%` P1 recall).
+# - Masking the 226-hour logging outage (`2005-03-01` to `2005-03-11`) and the 24 recovery windows whose lookback overlaps it brings test RMSE to `5.556` (+21.3% over persistence) with `98.75%` raw `q99` coverage (`99.02%` after ACI-CQR).
+# - Pooled diurnal calibration flags 6 of 50 SIDs using exact finite-sample ranks (`0` extrapolated flags), with `1 / 281` sensor-wide e-value hours and `4 / 281` CUSUM hours (peak `M = 135.91`).
+# - Without the Priority-1 floor, risk scoring reaches `0.9772` P1 AUROC (`0.9413` with `rule_level=0`, `87.3%` risk-only P1 recall vs. `3.4%` non-P1 escalation). Episode correlation compresses 19,774 test alerts into 84 episodes (`99.58%` reduction, 16 multi-stage, `100%` P1 recall), surfacing the WebDAV/HTTP sweeps (`2005-03-24`), MySQL scan (`2005-03-26`), and CodeRed v2 / `cmd.exe` bursts.

@@ -16,6 +16,7 @@ jobs:
   auto-merge:
     runs-on: ubuntu-latest
     if: >-
+      github.actor == 'dependabot[bot]' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -25,18 +26,24 @@ jobs:
         with:
           github-token: ${{ github.token }}
 
-      - name: Enable auto-merge
+      - name: Enable auto-merge for non-major updates
+        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
           if output=$(gh pr merge --auto --squash "$PR_URL" 2>&1); then
             echo "$output"
-          else
-            echo "$output" >&2
-            if printf '%s\n' "$output" | grep -qi "clean status"; then
+          elif printf '%s\n' "$output" | grep -qi "clean status"; then
+            if gh pr view "$PR_URL" --json statusCheckRollup \
+              --jq 'any(.statusCheckRollup[]; .name == "check" and .conclusion == "SUCCESS")' \
+              | grep -qx true; then
               gh pr merge --squash "$PR_URL"
             else
+              echo "CI 'check' job has not succeeded yet; skipping immediate merge." >&2
               exit 1
             fi
+          else
+            echo "$output" >&2
+            exit 1
           fi

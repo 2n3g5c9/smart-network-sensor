@@ -794,6 +794,34 @@ def test_plot_episodes_overview_sparse_dense_and_empty() -> None:
     finally:
         plt.close(fig_ep_empty)
 
+    # Custom priority values outside 1..4 (e.g., "5") must still be plotted and listed in legend
+    custom_p5 = pl.DataFrame(
+        {
+            "start_time": [datetime(2026, 1, 1)],
+            "end_time": [datetime(2026, 1, 1, 0, 5)],
+            "alert_count": [3],
+            "priority1_count": [0],
+            "host_count": [2],
+            "max_risk": [0.8],
+            "min_priority": ["5"],
+            "descriptions": [["Custom Priority 5 Event"]],
+        }
+    )
+    fig_ep_p5 = plot_episodes_overview(custom_p5, risk_threshold=0.52)
+    try:
+        from matplotlib.collections import PathCollection
+
+        fig_ep_p5.canvas.draw()
+        filled = [
+            col
+            for col in fig_ep_p5.axes[0].collections
+            if isinstance(col, PathCollection) and len(col.get_facecolor()) > 0
+        ]
+        assert len(filled) >= 1
+        assert any("Min Priority 5" in t.get_text() for t in fig_ep_p5.legends[0].get_texts())
+    finally:
+        plt.close(fig_ep_p5)
+
 
 def test_plot_forecast_benchmark_and_style_helpers() -> None:
     bench_df = pl.DataFrame(

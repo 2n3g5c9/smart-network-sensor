@@ -735,3 +735,22 @@ def test_train_quantile_forecaster_sample_weights_and_calibrate_quantile_aci() -
         train_quantile_forecaster(tr_x, tr_y, sample_weights=np.zeros(n_train))
     with pytest.raises(ValueError, match="sample_weights"):
         train_quantile_forecaster(tr_x, tr_y, sample_weights=np.ones(n_train - 1))
+
+    # Ultra-tail quantile level (0.9999, alpha_target=0.0001 < 0.0005) must not clamp alpha_t up
+    val_y_ultra = np.zeros((20, 2), dtype=np.float64)
+    val_y_ultra[-1, 0] = 5.0
+    test_y_ultra = np.full((15, 2), 6.0, dtype=np.float64)
+    val_qf_ultra = QuantileForecast(
+        median=np.zeros((20, 2)),
+        quantiles=np.stack([np.zeros((20, 2)), np.zeros((20, 2))], axis=-1),
+        levels=(0.5, 0.9999),
+    )
+    test_qf_ultra = QuantileForecast(
+        median=np.zeros((15, 2)),
+        quantiles=np.stack([np.zeros((15, 2)), np.zeros((15, 2))], axis=-1),
+        levels=(0.5, 0.9999),
+    )
+    cal_ultra = calibrate_quantile_aci(
+        val_y_ultra, val_qf_ultra, test_y_ultra, test_qf_ultra, gamma=0.05
+    )
+    assert float(cal_ultra.level(0.9999)[-1, 0]) >= 5.0
