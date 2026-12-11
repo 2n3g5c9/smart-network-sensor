@@ -1,5 +1,5 @@
 <div align="center">
-  <img width="512" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/banner.png" alt="smart-network-sensor">
+  <img width="512" src="./img/banner.png" alt="smart-network-sensor">
 </div>
 
 <p align="center">
@@ -24,10 +24,10 @@
 
 ## ✍️ Foreword
 
-NIDS sensors can generate a tremendous number of alerts (most often false positives) that are hard to make sense of. This repository analyzes 3 public captures (`SotM34`, `Threatglass`, and `USMA CDX`), achieving a 98.7–99.9% alert-to-episode compression ratio while retaining 100.0% of critical Priority-1 alerts using leak-free causal signature selection, channel-independent Huber-quantile forecasting, BH-FDR regime-aware conformal anomaly detection, multi-scale risk scoring, and Time-Cosine episode correlation.
+NIDS sensors generate large volumes of alerts (mostly false positives) that obscure real incidents. This repository analyzes three public captures (`SotM34`, `Threatglass`, and `USMA CDX`), achieving 98.7–99.9% alert-to-episode compression with 100.0% Priority-1 recall via causal signature selection, Huber-quantile forecasting, BH-FDR conformal anomaly detection, multi-scale risk scoring, and Time-Cosine episode correlation.
 
 <div align="center">
-  <img width="650" src="https://raw.githubusercontent.com/2n3g5c9/smart-network-sensor/main/img/example.png" alt="smart-network-sensor example">
+  <img width="650" src="./img/example.png" alt="smart-network-sensor example">
 </div>
 
 ## 🏁 Getting started
@@ -61,11 +61,11 @@ Open any notebook under `notebooks/`:
 - [notebooks/SotM34.ipynb](./notebooks/SotM34.ipynb) ([`.py`](./notebooks/SotM34.py))
 - [notebooks/Threatglass.ipynb](./notebooks/Threatglass.ipynb) ([`.py`](./notebooks/Threatglass.py))
 - [notebooks/USMA_CDX_Network.ipynb](./notebooks/USMA_CDX_Network.ipynb) ([`.py`](./notebooks/USMA_CDX_Network.py))
-- [notebooks/Benchmark_and_Modern_Formats.ipynb](./notebooks/Benchmark_and_Modern_Formats.ipynb) ([`.py`](./notebooks/Benchmark_and_Modern_Formats.py)): cross-capture forecaster/correlation ablations and Suricata EVE / Snort 3 JSON showcase
+- [notebooks/Benchmark_and_Modern_Formats.ipynb](./notebooks/Benchmark_and_Modern_Formats.ipynb) ([`.py`](./notebooks/Benchmark_and_Modern_Formats.py)): cross-capture ablations and Suricata EVE / Snort 3 JSON ingestion
 
 ## 🔧 Development
 
-Shared parsing (Snort 2 syslog/fast/full, Suricata EVE JSON, and Snort 3 `alert_json`), time-series preparation (`ArcsinhScaler`), PyTorch quantile and LSTM forecasting, regime-aware conformal anomaly detection, multi-scale risk scoring, Time-Cosine episode correlation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
+Shared parsing (Snort 2, Suricata EVE JSON, Snort 3 `alert_json`), regular-grid time-series framing (`ArcsinhScaler`), PyTorch quantile and LSTM forecasters, conformal anomaly detection, multi-scale risk scoring, Time-Cosine episode correlation, and plotting live in [`src/smart_network_sensor/`](./src/smart_network_sensor).
 
 Notebooks are paired with `py:percent` scripts via **[Jupytext](https://jupytext.readthedocs.io/)** (`notebooks/*.py` ↔ `notebooks/*.ipynb`) so PR diffs stay readable while rendered outputs remain on GitHub. Edit either file and sync pairs with `just sync`.
 
@@ -80,6 +80,7 @@ just setup       # Sync locked environment and install prek hooks
 just lab         # Launch JupyterLab with repo .jupyter/ config
 just sync        # Sync paired .py / .ipynb notebooks and format with Ruff
 just execute-all # Re-execute all notebooks headlessly and re-sync pairs
+just report      # Export code-free HTML reports into build/reports/
 just check       # Run sync-check, ruff, ty, pytest -W error, and uv audit
 just hooks       # Run all prek hooks across tracked files
 ```

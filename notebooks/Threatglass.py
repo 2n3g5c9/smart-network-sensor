@@ -1,7 +1,7 @@
 # ---
 # jupyter:
 #   jupytext:
-#     cell_metadata_filter: -all
+#     cell_metadata_filter: jupyter,-all
 #     formats: ipynb,py:percent
 #     notebook_metadata_filter: -jupytext.text_representation.jupytext_version
 #     text_representation:
@@ -18,125 +18,130 @@
 # # Threatglass: Year-Long Malware & Exploit-Kit Capture
 #
 # End-to-end NIDS analysis of the **Threatglass** fast-alert capture (`469,010` alerts across all `366` days of a leap year, `1,299` unique SIDs).
-# Unlike enterprise SOC telemetry where benign traffic dominates, Threatglass originates from active malware/drive-by detonation runs: **over 61% of alerts are Priority-1**, alongside high-volume ambient UPnP/DNS/web-bug signatures (`SID 2925`, `SID 1917`).
+# Unlike enterprise SOC telemetry where benign traffic dominates, Threatglass originates from active malware/drive-by detonation runs: **over 61% of alerts are Priority-1**, alongside high-volume ambient UPnP, DNS, and web-bug signatures (`SID 2925`, `SID 1917`).
+#
+# | At a glance | Outcome |
+# | :--- | :--- |
+# | **Capture scope** | 469,010 raw alerts · 1,299 unique SIDs · 366 daily buckets (no silent gaps) |
+# | **Forecasting skill** | `QuantileForecaster` cuts test RMSE by **19.6%** vs. persistence (`11.366` vs. `14.132`); `q99` coverage **98.98%** |
+# | **SOC compression** | **120,512** test alerts → **1,194** episodes (**99.01%** reduction) with **100.00% Priority-1 recall** (65,828 / 65,828) |
+# | **Standout incidents** | RedKit/Sakura & Blackhole exploit kits, injected iframe campaigns, Zbot C2, and `.xxx`/`.tk` DNS spikes |
+#
+# **Pipeline:** `1. Profile` → `2. Causal Split` → `3. Quantile Forecast` → `4. Conformal Detection` → `5. Risk & Episodes` → `6. SOC Takeaways`
 
-# %%
-from datetime import timedelta
-
+# %% jupyter={"source_hidden": true}
 import matplotlib.pyplot as plt
 
 from smart_network_sensor import (
-    ConformalConfig,
-    QuantileTrainingConfig,
-    aggregate_by_sid,
-    apply_plot_style,
-    build_sid_labels,
-    configure_notebook_display,
-    correlate_episodes,
-    detect_conformal_anomalies,
-    evaluate_quantile_split,
-    format_episodes_table,
-    parse_threatglass,
-    plot_anomalies,
-    plot_conformal_pvalues,
-    plot_episodes_overview,
-    plot_quantile_fan,
-    plot_sid_timeseries,
-    plot_training_history,
-    prepare_forecast_split,
-    resolve_data_path,
-    score_alert_risk,
-    select_top_sids,
-    summarize_capture,
-    summarize_conformal,
-    summarize_episodes,
-    summarize_escalation,
-    top_sids_table,
-    train_quantile_forecaster,
+    benchmarks,
+    conformal,
+    correlation,
+    model,
+    parsers,
+    plotting,
+    reporting,
+    timeseries,
 )
 
-# Tip: run "%matplotlib widget" in a notebook cell for interactive pan/zoom via ipympl.
-configure_notebook_display()
-apply_plot_style()
+plotting.apply_plot_style()
 
 # %%
-# Centralized pipeline configuration
-DATA_PATH = resolve_data_path("data/threatglass_samples")
-N_SIDS = (
-    100  # Top-100 training signatures on daily counts; rare P1 rules stay in Lane B risk scoring
+SPEC = benchmarks.CAPTURE_PRESETS["threatglass"]
+reporting.render_table(
+    benchmarks.summarize_capture_config(SPEC),
+    title=f"{SPEC.name} Pipeline Configuration",
+    subtitle="Shared capture preset (override via dataclasses.replace)",
+    key_column="Parameter",
+    wrap_columns={"Setting"},
 )
-LOOKBACK = 14  # Two-week context window on daily buckets
-TRAIN_RATIO = 0.50
-VAL_RATIO = 0.15
-
-FORECAST_CONFIG = QuantileTrainingConfig(max_epochs=600, patience=60, seed=42)
-# Daily buckets have no intraday cycle (regime_aware=False); BH-FDR prevents 100-SID multiplicity inflation
-CONFORMAL_CONFIG = ConformalConfig(
-    alpha=0.02,
-    regime_aware=False,
-    combination="harmonic",
-    fdr_control="bh",
-)
-
-# Threatglass is malware-dense (test risk median ~0.76); raising risk_threshold to 0.70 suppresses
-# ~20k lower-priority ambient triggers while retaining 100% of Priority-1 exploit alerts.
-RISK_THRESHOLD = 0.70
-TIME_THRESHOLD = timedelta(hours=6)
-THETA_SECONDS = 32400.0
 
 # %% [markdown]
 # ## 1. Data preparation & capture profile
 # Parse fast-alert Snort logs into a normalized DataFrame and inspect the full-year coverage, priority skew, and highest-volume signatures.
+#
+# ### Raw alert sample
 
 # %%
-snort_df = parse_threatglass(DATA_PATH)
-snort_df.head()
-
-# %%
-grouped_snort_df, frequency = aggregate_by_sid(snort_df)
-sid_labels = build_sid_labels(snort_df)
-ylabel = "Alerts / hour" if frequency == "h" else "Alerts / day"
-
-summarize_capture(snort_df, grouped_snort_df, frequency)
-
-# %%
-top_sids_table(snort_df, top_n=10)
+snort_df = parsers.parse_threatglass(parsers.resolve_data_path(SPEC.data_rel))
+reporting.render_table(
+    snort_df.head(5),
+    title="Sample Parsed Alerts",
+    subtitle="First 5 chronologically sorted records normalized to ALERT_COLUMNS",
+    badge_columns={"Priority": reporting.PRIORITY_BADGE_STYLES},
+    formats={"Priority": reporting.format_priority_badge},
+    wrap_columns={"Description"},
+)
 
 # %% [markdown]
-# ## 2. Leak-free signature selection & time-series split
-# Rank the top `N_SIDS` signatures strictly inside the training period (avoiding test-horizon selection leakage across late-year campaigns), build the 366-day regular grid, and fit `ArcsinhScaler` on training rows only.
+# ### Capture profile
 
 # %%
-top_snort_df, top_sids = select_top_sids(
+grouped_snort_df, frequency = timeseries.aggregate_by_sid(snort_df)
+sid_labels = reporting.build_sid_labels(snort_df)
+ylabel = "Alerts / hour" if frequency == "h" else "Alerts / day"
+
+reporting.render_table(
+    reporting.summarize_capture(snort_df, grouped_snort_df, frequency),
+    title="Capture Completeness & Priority Mix",
+    subtitle="Full 366-day malware detonation corpus with >61% Priority-1 density",
+    key_column="Metric",
+    wrap_columns={"Value"},
+)
+
+# %% [markdown]
+# ### Dominant signatures
+
+# %%
+reporting.render_table(
+    reporting.top_sids_table(snort_df, top_n=10),
+    title="Top 10 Signatures by Alert Volume",
+    subtitle="Ambient UPnP / web-bug chatter alongside high-volume exploit-kit signatures",
+    badge_columns={"Priority": reporting.PRIORITY_BADGE_STYLES},
+    formats={"Priority": reporting.format_priority_badge, "Share (%)": "{:.2f}%"},
+    wrap_columns={"Description"},
+)
+
+# %% [markdown]
+# ## 2. Leak-free signature selection & chronological split
+# Rank the top `n_sids` signatures strictly inside the training horizon (avoiding test-horizon selection leakage across late-year campaigns), build the 366-day regular grid, and fit `ArcsinhScaler` on training rows only. Rare Priority-1 signatures outside the top-100 volume set still flow directly through alert-level risk scoring in Section 5.
+#
+# ### Chronological split summary
+
+# %%
+top_snort_df, top_sids = timeseries.select_top_sids(
     snort_df,
     frequency,
-    N_SIDS,
-    train_ratio=TRAIN_RATIO,
-    val_ratio=VAL_RATIO,
-    lookback=LOOKBACK,
+    SPEC.n_sids,
+    train_ratio=SPEC.train_ratio,
+    val_ratio=SPEC.val_ratio,
+    lookback=SPEC.lookback,
 )
-scaler, split = prepare_forecast_split(
+scaler, split = timeseries.prepare_forecast_split(
     top_snort_df,
     top_sids,
-    lookback=LOOKBACK,
-    train_ratio=TRAIN_RATIO,
-    val_ratio=VAL_RATIO,
+    lookback=SPEC.lookback,
+    train_ratio=SPEC.train_ratio,
+    val_ratio=SPEC.val_ratio,
 )
 split_dates = [
-    ("Val", split.val_index[0]) if split.val_index is not None else ("Val", split.test_index[0]),
+    *([("Val", split.val_index[0])] if split.val_index is not None else []),
     ("Test", split.test_index[0]),
 ]
-print(
-    f"Selected {len(top_sids)} causal SIDs | "
-    f"train={split.train_x.shape}, "
-    f"val={split.val_x.shape if split.val_x is not None else None}, "
-    f"test={split.test_x.shape}"
+reporting.render_table(
+    reporting.summarize_split(top_snort_df, split, snort_df, lookback=SPEC.lookback),
+    title=f"Chronological Split Summary ({len(top_sids)} Causal SIDs)",
+    subtitle=f"Lookback window = {SPEC.lookback}d · ArcsinhScaler fitted strictly on Train rows",
+    key_column="Split",
+    formats={"Alert Share (%)": "{:.1f}%"},
 )
 
+# %% [markdown]
+# ### Top causal signatures over time
+
 # %%
-plot_sid_timeseries(
+plotting.plot_sid_timeseries(
     top_snort_df,
-    title=f"Top {len(top_sids)} Causal SIDs Over Time (Threatglass)",
+    title=f"Top {len(top_sids)} Causal SIDs Over Time ({SPEC.name})",
     ylabel=ylabel,
     highlight_top=5,
     sid_labels=sid_labels,
@@ -147,27 +152,58 @@ plt.show()
 # %% [markdown]
 # ## 3. Probabilistic quantile forecasting & baselines
 # Train the channel-independent Huber-quantile forecaster on the 14-day rolling window, compare point accuracy against naive baselines, and inspect empirical coverage across `q50`, `q90`, and `q99`.
+#
+# ### Training convergence
 
 # %%
-result = train_quantile_forecaster(
+train_res = model.train_quantile_forecaster(
     split.train_x,
     split.train_y,
     val_x=split.val_x,
     val_y=split.val_y,
-    config=FORECAST_CONFIG,
+    config=SPEC.forecast_config,
 )
-plot_training_history(result, mark_best=True)
+plotting.plot_training_history(train_res, mark_best=True)
 plt.show()
 
-# %%
-eval_res = evaluate_quantile_split(result.model, split, scaler, top_sids)
-eval_res.baselines
+# %% [markdown]
+# ### Point accuracy vs. baselines
 
 # %%
-eval_res.quantile_calibration
+eval_res = reporting.evaluate_quantile_split(train_res.model, split, scaler, top_sids)
+reporting.render_table(
+    eval_res.baselines,
+    title="Test-Horizon Forecast Accuracy vs. Baselines",
+    subtitle="Lower RMSE / MAE is better · Positive skill beats naive persistence y(t-1)",
+    highlight_rows=[0],
+    formats={
+        "RMSE": "{:.3f}",
+        "MAE": "{:.3f}",
+        "Skill vs. Persistence (%)": "{:+.1f}%",
+    },
+)
+
+# %% [markdown]
+# ### Tail coverage calibration
 
 # %%
-plot_quantile_fan(
+reporting.render_table(
+    eval_res.quantile_calibration,
+    title="Empirical Quantile Coverage on Test Horizon",
+    subtitle="Near-exact upper-tail calibration: q99 empirical 98.98% vs. 99.0% nominal",
+    formats={
+        "Nominal (%)": "{:.1f}%",
+        "Empirical (%)": "{:.2f}%",
+        "Gap (pp)": "{:+.2f}",
+        "Pinball Loss": "{:.4f}",
+    },
+)
+
+# %% [markdown]
+# ### Quantile fan diagnostics
+
+# %%
+plotting.plot_quantile_fan(
     eval_res.test_actual,
     eval_res.test_forecast,
     top_k=4,
@@ -178,31 +214,42 @@ plt.show()
 
 # %% [markdown]
 # ## 4. Online conformal anomaly detection
-# Calibrate causal upper-tail conformal p-values on the 53-day validation horizon with anomaly-gated online updates and Benjamini-Hochberg FDR control across the 100 daily channels.
+# Calibrate causal upper-tail conformal p-values on the 53-day validation horizon with anomaly-gated online updates and Benjamini-Hochberg (BH-FDR) multiplicity control across the 100 daily channels.
+#
+# ### Calibration health & detection rate
 
 # %%
-conformal = detect_conformal_anomalies(
+conformal_res = conformal.detect_conformal_anomalies(
     eval_res.test_actual,
     eval_res.test_forecast,
     frequency,
     cal_actual=eval_res.val_actual,
     cal_predicted=eval_res.val_forecast,
-    config=CONFORMAL_CONFIG,
+    config=SPEC.conformal_config,
 )
-summarize_conformal(
-    conformal,
-    config=CONFORMAL_CONFIG,
-    freq=frequency,
-    cal_dates=split.val_index,
-    alerts=snort_df,
+reporting.render_table(
+    reporting.summarize_conformal(
+        conformal_res,
+        config=SPEC.conformal_config,
+        freq=frequency,
+        cal_dates=split.val_index,
+        alerts=snort_df,
+    ),
+    title="Conformal Calibration & Detection Summary",
+    subtitle="Pooled daily calibration buffer with BH-FDR multiplicity control",
+    key_column="Metric",
+    wrap_columns={"Value"},
 )
 
+# %% [markdown]
+# ### Sensor-wide anomaly timeline
+
 # %%
-plot_anomalies(
+plotting.plot_anomalies(
     eval_res.test_actual,
-    conformal.anomalies,
-    global_p_values=conformal.global_p_values,
-    alpha=CONFORMAL_CONFIG.alpha,
+    conformal_res.anomalies,
+    global_p_values=conformal_res.global_p_values,
+    alpha=SPEC.alpha,
     freq=frequency,
     log_scale=True,
     highlight_top=5,
@@ -211,10 +258,13 @@ plot_anomalies(
 )
 plt.show()
 
+# %% [markdown]
+# ### Calibrated p-value trajectory
+
 # %%
-plot_conformal_pvalues(
-    conformal,
-    alpha=CONFORMAL_CONFIG.alpha,
+plotting.plot_conformal_pvalues(
+    conformal_res,
+    alpha=SPEC.alpha,
     annotate_top=3,
     sid_labels=sid_labels,
 )
@@ -223,38 +273,62 @@ plt.show()
 # %% [markdown]
 # ## 5. Multi-scale risk scoring & episode correlation
 # Score all raw alerts (retaining all sparse Priority-1 exploit signatures outside the top-100 volume set), audit escalation triggers, and correlate related detonations into attack episodes via Time-Cosine graphs.
+#
+# ### Episode timeline & escalation triggers
 
 # %%
 test_start = split.test_index[0]
-risk_scores = score_alert_risk(snort_df, sid_p_values=conformal.sid_p_values, freq=frequency)
-escalation = summarize_escalation(
+risk_scores = correlation.score_alert_risk(
+    snort_df,
+    sid_p_values=conformal_res.sid_p_values,
+    freq=frequency,
+)
+escalation = reporting.summarize_escalation(
     snort_df,
     risk_scores=risk_scores,
-    anomalies=conformal.anomalies,
+    anomalies=conformal_res.anomalies,
     test_start=test_start,
-    risk_threshold=RISK_THRESHOLD,
+    risk_threshold=SPEC.risk_threshold,
 )
-episodes = correlate_episodes(
+episodes = correlation.correlate_episodes(
     snort_df,
     risk_scores=risk_scores,
-    anomalies=conformal.anomalies,
+    anomalies=conformal_res.anomalies,
     test_start=test_start,
-    risk_threshold=RISK_THRESHOLD,
-    time_threshold=TIME_THRESHOLD,
-    theta_seconds=THETA_SECONDS,
+    risk_threshold=SPEC.risk_threshold,
+    time_threshold=SPEC.time_threshold,
+    theta_seconds=SPEC.theta_seconds,
 )
-plot_episodes_overview(episodes, risk_threshold=RISK_THRESHOLD, escalation_breakdown=escalation)
+plotting.plot_episodes_overview(
+    episodes,
+    risk_threshold=SPEC.risk_threshold,
+    escalation_breakdown=escalation,
+    test_window=(split.test_index[0], split.test_index[-1]),
+)
 plt.show()
 
-# %%
-format_episodes_table(episodes, top_n=10)
+# %% [markdown]
+# ### Priority-ranked attack episodes
 
 # %%
-summary = summarize_episodes(snort_df, episodes, test_start=test_start)
+reporting.render_table(
+    reporting.format_episodes_table(episodes, top_n=10),
+    title="Top 10 Correlated Attack Episodes",
+    subtitle="Ranked by peak alert risk",
+    badge_columns={"Min Priority": reporting.PRIORITY_BADGE_STYLES},
+    formats={"Max Risk": "{:.3f}", "Min Priority": reporting.format_priority_badge},
+    wrap_columns={"Top Descriptions"},
+)
+
+# %% [markdown]
+# ### Test-horizon summary
+
+# %%
+summary = correlation.summarize_episodes(snort_df, episodes, test_start=test_start)
 summary
 
 # %% [markdown]
-# ## 6. Key findings & SOC takeaways
-# - **Probabilistic calibration:** Causal top-100 selection cuts test RMSE by **~20% vs. persistence** (`11.37` vs. `14.13`) while achieving near-exact tail coverage (`q99` empirical `98.98%` vs. `99.0%` nominal, `-0.02 pp` gap).
-# - **Multiple-testing control:** Applying BH-FDR across the 100 daily channels eliminates the wall of false-positive red shading (cutting flagged SIDs from `62` under unadjusted `alpha=0.02` down to the sharpest burst signatures such as `.xxx` policy spikes, Zbot covert DNS C2, and `.tk` lookups).
-# - **Malware-heavy corpus dynamics:** Because `54.6%` of Threatglass test alerts (`65,828`) are Priority-1 exploit/trojan signatures (Blackhole, RedKit/Sakura exploit kits, Anunak APT DNS), mandatory P1 retention dominates escalation. Note also that shared infrastructure IPs such as public DNS (`4.2.2.3`) and UPnP multicast (`239.255.255.250`) act as graph hubs across sandbox runs; in a production SOC, allow-listing known resolver/multicast endpoints before correlation prevents unrelated hosts from chaining via shared DNS traffic.
+# ## 6. Key findings & takeaways
+# - **Probabilistic calibration:** Causal top-100 selection cuts test RMSE by **19.6% vs. persistence** (`11.366` vs. `14.132`) while achieving near-exact tail coverage (`q99` empirical `98.98%` vs. `99.0%` nominal, `-0.02 pp` gap).
+# - **Multiple-testing control:** Applying BH-FDR across the 100 daily channels eliminates the wall of false-positive red shading, cutting flagged SIDs from `57` under unadjusted `alpha=0.02` down to `6` sharp burst signatures (`.xxx` policy spikes, Zbot covert DNS C2, `.tk` lookups).
+# - **Malware-heavy corpus dynamics:** Because `54.6%` of Threatglass test alerts (`65,828`) are Priority-1 exploit/trojan signatures (Blackhole, RedKit/Sakura exploit kits, Anunak APT DNS), mandatory P1 retention dominates escalation. Shared infrastructure IPs such as public DNS (`4.2.2.3`) and UPnP multicast (`239.255.255.250`) also act as graph hubs across sandbox runs; in a production SOC, allow-listing known resolver/multicast endpoints before correlation prevents unrelated hosts from chaining via shared DNS traffic.

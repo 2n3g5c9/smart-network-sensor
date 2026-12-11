@@ -5,6 +5,13 @@
   "@jupyterlab/notebook-extension:tracker": {
     "recordTiming": true
   },
+  "@jupyterlab/toc-extension:registry": {
+    "maximalDepth": 3,
+    "numberingH1": false,
+    "numberHeaders": false,
+    "includeOutput": false,
+    "syncCollapseState": true
+  },
   "jupyter-ruff:plugin": {
     "format-on-save": true,
     "sort-imports": true

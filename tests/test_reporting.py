@@ -1,24 +1,37 @@
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import polars as pl
 
 from smart_network_sensor import (
+    CAPTURE_PRESETS,
+    DEFAULT_CAPTURES,
+    CaptureSpec,
     ConformalConfig,
+    HtmlTable,
     QuantileTrainingConfig,
+    TrainingConfig,
     aggregate_by_sid,
     build_sid_labels,
-    configure_notebook_display,
+    capture_presets_table,
     correlate_episodes,
     detect_conformal_anomalies,
+    evaluate_correlation_ablation,
     evaluate_quantile_split,
+    fit_capture_runs,
     format_episodes_table,
+    format_priority_badge,
     prepare_forecast_split,
+    render_table,
     score_alert_risk,
     select_top_sids,
     summarize_capture,
+    summarize_capture_config,
     summarize_conformal,
     summarize_escalation,
+    summarize_forecast_benchmark,
+    summarize_split,
     top_sids_table,
     train_quantile_forecaster,
 )
@@ -64,7 +77,6 @@ def _make_synthetic_alerts(total_hours: int = 48, burst_hour: int = 40) -> pl.Da
 
 
 def test_capture_eda_and_sid_labels() -> None:
-    configure_notebook_display()
     alerts = _make_synthetic_alerts()
     grouped, freq = aggregate_by_sid(alerts)
     assert freq == "h"
@@ -179,18 +191,132 @@ def test_evaluate_quantile_split_conformal_and_episode_reporting() -> None:
     ep_table = format_episodes_table(episodes, top_n=5, max_descriptions=2)
     assert not ep_table.is_empty()
     assert ep_table.columns == [
-        "start_time",
-        "duration",
-        "alerts",
-        "p1_alerts",
-        "max_risk",
-        "min_prio",
-        "srcs",
-        "dsts",
-        "sids",
-        "top_descriptions",
+        "Start Time",
+        "Duration",
+        "Alerts",
+        "P1 Alerts",
+        "Max Risk",
+        "Min Priority",
+        "Sources",
+        "Targets",
+        "SIDs",
+        "Top Descriptions",
     ]
-    assert int(ep_table["alerts"][0]) == int(episodes["alert_count"][0])
+    assert int(ep_table["Alerts"][0]) == int(episodes["alert_count"][0])
+
+    split_tbl = summarize_split(top_df, split, alerts, lookback=6)
+    assert split_tbl.columns == [
+        "Split",
+        "Date Span",
+        "Buckets",
+        "Supervised Windows",
+        "Raw Alerts",
+        "Alert Share (%)",
+    ]
+    assert len(split_tbl) == 3
+    assert int(split_tbl["Buckets"].sum()) == len(top_df)
+    assert int(split_tbl["Raw Alerts"].sum()) == len(alerts)
+
+
+def test_html_table_rendering_and_truncation() -> None:
+    frame = pl.DataFrame(
+        {
+            "Priority": ["1", "2", "3", "4", "-"],
+            "Description": [
+                "ET TROJAN Win32.Zbot.chas/Unruy. <script>",
+                "Routine probe",
+                "Ping",
+                "Info",
+                None,
+            ],
+            "Alerts": [2302, 65, 10, 1, 0],
+            "Score": [0.901, 0.75, float("nan"), 0.1, 0.0],
+        }
+    )
+    tbl = render_table(
+        frame,
+        title="Incident Summary",
+        subtitle="HTML rendering check",
+        highlight_rows=[0],
+        badge_columns={"Priority": {"1": ("#FEE2E2", "#DC2626")}},
+        formats={"Priority": format_priority_badge, "Score": "{:.3f}"},
+        wrap_columns={"Description"},
+        key_column="Priority",
+    )
+    assert isinstance(tbl, HtmlTable)
+    html_out = tbl._repr_html_()
+    assert "Incident Summary" in html_out
+    assert "HTML rendering check" in html_out
+    assert "2,302" in html_out
+    assert "0.901" in html_out
+    assert "0.750" in html_out
+    assert "&lt;script&gt;" in html_out
+    assert ">P1</span>" in html_out
+    assert ">-</td>" in html_out
+    assert "shape:" not in html_out
+    assert "Incident Summary" in repr(tbl)
+
+    empty_tbl = render_table(frame.head(0), title="Empty")
+    assert "No records to display." in empty_tbl.to_html()
+
+    # Truncation strips trailing punctuation so we never emit four dots ("....")
+    dotted = pl.DataFrame(
+        {
+            "SID": ["999"],
+            "Description": ["ET TROJAN Win32.Zbot.chas/Unruy. extra"],
+        }
+    )
+    labels = build_sid_labels(dotted, max_len=33)
+    assert labels["999"].endswith("Unruy…")
+    assert ".…" not in labels["999"]
+
+
+def test_capture_presets_and_benchmark_helpers(tmp_path: Path) -> None:
+    assert set(CAPTURE_PRESETS) == {"sotm34", "threatglass", "usma_cdx"}
+    assert len(DEFAULT_CAPTURES) == 3
+
+    cfg_tbl = summarize_capture_config(CAPTURE_PRESETS["sotm34"])
+    assert cfg_tbl.columns == ["Parameter", "Setting"]
+    assert "Tuning rationale" in cfg_tbl["Parameter"].to_list()
+
+    presets_tbl = capture_presets_table()
+    assert len(presets_tbl) == 3
+    assert presets_tbl["Capture"].to_list() == ["SotM34", "Threatglass", "USMA CDX"]
+
+    # Smoke-test benchmark runner on a tiny synthetic capture spec
+    synth_alerts = _make_synthetic_alerts(total_hours=48, burst_hour=40)
+    synth_path = tmp_path / "synth.log"
+    synth_path.write_text("placeholder", encoding="utf-8")
+
+    tiny_spec = CaptureSpec(
+        key="tiny",
+        name="Tiny",
+        parser=lambda _p: synth_alerts,
+        data_rel=str(synth_path),
+        n_sids=3,
+        lookback=4,
+        train_ratio=0.50,
+        val_ratio=0.20,
+        regime_aware=False,
+        max_epochs=25,
+        patience=10,
+        risk_threshold=0.52,
+        time_threshold=timedelta(minutes=15),
+        theta_seconds=1350.0,
+    )
+    runs = fit_capture_runs(
+        [tiny_spec],
+        lstm_config=TrainingConfig(max_epochs=15, neurons=4, batch_size=8, patience=8, seed=42),
+    )
+    assert len(runs) == 1
+    f_bench = summarize_forecast_benchmark(runs)
+    assert len(f_bench) == 1
+    assert f_bench["Capture"][0] == "Tiny"
+    assert "Quantile RMSE" in f_bench.columns
+
+    c_bench = evaluate_correlation_ablation(runs)
+    assert len(c_bench) == 3
+    assert set(c_bench["Capture"].to_list()) == {"Tiny"}
 
 
 def test_reporting_handles_empty_frames() -> None:
